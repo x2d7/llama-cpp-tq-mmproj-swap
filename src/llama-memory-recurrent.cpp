@@ -641,7 +641,10 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
         if (cell.pos >= 0 && last_pos != cell.pos + (llama_pos) n_seq_tokens) {
             // What should happen when the pos backtracks or skips a value?
             // Clearing the state mid-batch would require special-casing which isn't done.
-            LLAMA_LOG_WARN("%s: non-consecutive token position %d after %d for sequence %d with %u new tokens\n",
+            // This is expected (and benign) for M-RoPE multimodal inputs, where the vision
+            // tokens keep the recurrent position at the insertion point; the state is still
+            // updated correctly by the forward pass.
+            LLAMA_LOG_DEBUG("%s: non-consecutive token position %d after %d for sequence %d with %u new tokens\n",
                 __func__, last_pos, cell.pos, ubatch.seq_id[i][0], n_seq_tokens);
         }
         cell.pos = last_pos;

@@ -52,8 +52,6 @@ bool gpu_swap_manager::swap_to_mmproj_gpu(struct mtmd_context * /*mctx*/,
 
     const int64_t t_start = ggml_time_us();
 
-    fprintf(stderr, "%s: offloading KV cache to RAM to free VRAM for mmproj\n", __func__);
-
     bool ok = llama_kv_cache_offload_to_cpu(lctx);
     if (!ok) {
         fprintf(stderr, "%s: failed to offload KV cache to CPU, entering ERROR state\n", __func__);
@@ -65,6 +63,13 @@ bool gpu_swap_manager::swap_to_mmproj_gpu(struct mtmd_context * /*mctx*/,
     // its graphs against the new tensor backends on the next forward pass.
     if (lctx) {
         ggml_backend_sched_reset(llama_context_get_sched(lctx));
+        // Free the main-model forward compute buffer (VRAM) during image
+        // encoding: it is not needed for the CLIP forward, and
+        // mtmd_helper_decode_image_chunk() -> llama_decode() will re-reserve it
+        // (sized only for the small image-token ubatch) once encoding writes
+        // the embeddings. This frees several hundred MiB so the vision compute
+        // buffer fits alongside the projector weights.
+        ggml_backend_sched_free_buffers(llama_context_get_sched(lctx));
     }
 
     state = gpu_swap_state::MMPROJ_ON_GPU;
@@ -74,8 +79,6 @@ bool gpu_swap_manager::swap_to_mmproj_gpu(struct mtmd_context * /*mctx*/,
     swap_stats.n_swap_mmproj_to_gpu++;
     swap_stats.t_swap_kv_to_cpu_us   += (t_end - t_start);
     swap_stats.t_swap_mmproj_to_gpu_us += (t_end - t_start);
-
-    fprintf(stderr, "%s: KV cache offloaded to RAM, mmproj can be moved to GPU\n", __func__);
 
     return true;
 }
@@ -98,8 +101,6 @@ bool gpu_swap_manager::swap_to_model_gpu(struct mtmd_context * /*mctx*/,
 
     const int64_t t_start = ggml_time_us();
 
-    fprintf(stderr, "%s: restoring KV cache to GPU after mmproj encoding\n", __func__);
-
     bool ok = llama_kv_cache_restore_to_gpu(lctx);
     if (!ok) {
         fprintf(stderr, "%s: failed to restore KV cache to GPU, entering ERROR state\n", __func__);
@@ -118,8 +119,6 @@ bool gpu_swap_manager::swap_to_model_gpu(struct mtmd_context * /*mctx*/,
     swap_stats.n_swap_kv_to_gpu++;
     swap_stats.t_swap_mmproj_to_cpu_us += (t_end - t_start);
     swap_stats.t_swap_kv_to_gpu_us    += (t_end - t_start);
-
-    fprintf(stderr, "%s: KV cache restored to GPU, mmproj offloaded\n", __func__);
 
     return true;
 }

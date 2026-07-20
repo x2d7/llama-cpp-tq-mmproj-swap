@@ -1122,7 +1122,7 @@ private:
 
             mmproj_gpu_swap = params_base.mmproj_gpu_swap && !model_dft;
             if (mmproj_gpu_swap) {
-                SRV_INF("%s", "[mtmd] GPU swap enabled: mmproj kept on CPU, loaded to GPU only for image encoding\n");
+                SRV_INF("%s", "[mtmd] GPU swap enabled: KV cache buffers freed during image encoding, mmproj loaded to GPU only on demand\n");
                 swap_mgr.enabled = true;
                 // Free enough VRAM to fit the mmproj weights (~1.1 GiB) plus the
                 // inference compute buffer (~0.25 GiB) and a safety margin.
@@ -3359,12 +3359,15 @@ private:
                     bool has_mtmd = false;
 
                     // swap mmproj to GPU for image encoding (kept on CPU otherwise).
-                    // Only swap when this task actually contains an image, so we never
-                    // disturb the model during idle/warmup passes.
-                    bool swapped_this_task = false;
-                    if (mmproj_gpu_swap && !mmproj_is_on_gpu &&
-                        input_tokens.find_next_media_chunk(0).first != nullptr) {
-                        SRV_INF("%s", "[mtmd] offloading model layers to free VRAM for mmproj\n");
+                    // Only swap when this pass is about to actually encode a media chunk
+                    // (the token at the current position is an unencoded media placeholder),
+                    // so a single image triggers exactly one swap cycle instead of one per
+                    // process_single() re-entry.
+                    const bool will_encode_media =
+                        slot.prompt.n_tokens() < slot.task->n_tokens() &&
+                        input_tokens[slot.prompt.n_tokens()] == LLAMA_TOKEN_NULL;
+                    if (mmproj_gpu_swap && !mmproj_is_on_gpu && will_encode_media) {
+                        SRV_INF("%s", "[mtmd] freeing KV cache buffers to free VRAM for mmproj\n");
                         swap_mgr.swap_to_mmproj_gpu(mctx, model_tgt, ctx_tgt);
                         SRV_INF("%s", "[mtmd] swapping mmproj to GPU for image encoding\n");
                         reload_mmproj(true);
@@ -3374,7 +3377,6 @@ private:
                             swap_mgr.swap_to_model_gpu(mctx, model_tgt, ctx_tgt);
                         } else {
                             mmproj_is_on_gpu = true;
-                            swapped_this_task = true;
                         }
                     }
 
@@ -3420,8 +3422,11 @@ private:
                         has_mtmd = true;
                     }
 
-                    // swap mmproj back to CPU after image encoding
-                    if (swapped_this_task) {
+                    // swap mmproj back to CPU after image encoding. Keep mmproj on the GPU
+                    // (and the KV cache offloaded) across all media chunks of this task, so a
+                    // multi-image request performs a single swap cycle instead of one per batch.
+                    if (mmproj_is_on_gpu &&
+                        input_tokens.find_next_media_chunk(slot.prompt.n_tokens()).first == nullptr) {
                         SRV_INF("%s", "[mtmd] swapping mmproj back to CPU\n");
                         reload_mmproj(false);
                         if (!mctx) {
@@ -3429,7 +3434,7 @@ private:
                         } else {
                             mmproj_is_on_gpu = false;
                         }
-                        SRV_INF("%s", "[mtmd] restoring model layers to GPU\n");
+                        SRV_INF("%s", "[mtmd] restoring KV cache buffers to GPU\n");
                         swap_mgr.swap_to_model_gpu(mctx, model_tgt, ctx_tgt);
                     }
 
