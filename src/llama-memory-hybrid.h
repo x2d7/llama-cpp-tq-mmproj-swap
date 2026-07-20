@@ -83,7 +83,11 @@ public:
     llama_kv_cache * get_mem_attn() const;
     llama_memory_recurrent * get_mem_recr() const;
 
-private:
+    // mmproj GPU-swap: offload/restore the attention KV cache to/from host RAM
+    bool offload_to_cpu() override;
+    bool restore_to_gpu() override;
+
+ private:
     const llama_hparams & hparams;
 
     const std::unique_ptr<llama_kv_cache> mem_attn;

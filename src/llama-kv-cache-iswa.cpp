@@ -259,6 +259,30 @@ llama_kv_cache * llama_kv_cache_iswa::get_swa() const {
     return kv_swa.get();
 }
 
+bool llama_kv_cache_iswa::offload_to_cpu() {
+    fprintf(stderr, "%s: [dbg] iswa offload: kv_base=%p kv_swa=%p\n", __func__,
+            (void *)kv_base.get(), (void *)kv_swa.get());
+    bool ok = true;
+    if (kv_base) {
+        bool r = kv_base->offload_to_cpu();
+        fprintf(stderr, "%s: [dbg] iswa offload base: %d\n", __func__, r);
+        ok = ok && r;
+    }
+    if (kv_swa) {
+        bool r = kv_swa->offload_to_cpu();
+        fprintf(stderr, "%s: [dbg] iswa offload swa: %d\n", __func__, r);
+        ok = ok && r;
+    }
+    return ok;
+}
+
+bool llama_kv_cache_iswa::restore_to_gpu() {
+    bool ok = true;
+    if (kv_base) ok = ok && kv_base->restore_to_gpu();
+    if (kv_swa)  ok = ok && kv_swa->restore_to_gpu();
+    return ok;
+}
+
 //
 // llama_kv_cache_iswa_context
 //

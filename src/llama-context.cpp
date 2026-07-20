@@ -729,6 +729,33 @@ ggml_backend_sched_t llama_context::get_sched() const {
     return sched.get();
 }
 
+// Reset the backend scheduler to re-evaluate backend assignments for tensors
+// Used after GPU swap operations to update tensor location tracking
+void llama_context_sched_update(struct llama_context * ctx) {
+    if (!ctx) return;
+    ggml_backend_sched_reset(ctx->get_sched());
+    ctx->sched_reserve();
+}
+
+ggml_backend_sched_t llama_context_get_sched(struct llama_context * ctx) {
+    if (!ctx) return nullptr;
+    return ctx->get_sched();
+}
+
+ggml_backend_t llama_context_get_cpu_backend(struct llama_context * ctx) {
+    if (!ctx) return nullptr;
+    ggml_backend_sched_t sched = ctx->get_sched();
+    if (!sched) return nullptr;
+    const int n = ggml_backend_sched_get_n_backends(sched);
+    for (int i = 0; i < n; i++) {
+        ggml_backend_t b = ggml_backend_sched_get_backend(sched, i);
+        if (b && ggml_backend_dev_type(ggml_backend_get_device(b)) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            return b;
+        }
+    }
+    return nullptr;
+}
+
 uint32_t llama_context::n_ctx() const {
     return cparams.n_ctx;
 }
@@ -3982,6 +4009,29 @@ size_t llama_state_set_data(llama_context * ctx, const uint8_t * src, size_t siz
     ctx->synchronize();
 
     return ctx->state_set_data(src, size);
+}
+
+// mmproj GPU-swap: offload/restore the KV cache buffers to/from host RAM
+bool llama_kv_cache_offload_to_cpu(struct llama_context * ctx) {
+    if (!ctx) {
+        return false;
+    }
+    llama_memory_t mem = ctx->get_memory();
+    if (!mem) {
+        return false;
+    }
+    return mem->offload_to_cpu();
+}
+
+bool llama_kv_cache_restore_to_gpu(struct llama_context * ctx) {
+    if (!ctx) {
+        return false;
+    }
+    llama_memory_t mem = ctx->get_memory();
+    if (!mem) {
+        return false;
+    }
+    return mem->restore_to_gpu();
 }
 
 bool llama_state_load_file(llama_context * ctx, const char * path_session, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
