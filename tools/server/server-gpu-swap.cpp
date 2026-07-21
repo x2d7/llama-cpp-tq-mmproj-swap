@@ -2,6 +2,7 @@
 
 #include "llama.h"
 #include "ggml.h"
+#include "ggml-cuda.h"
 
 #include <cstdio>
 #include <cstring>
@@ -17,6 +18,34 @@
 // (llama_kv_cache::ctxs_bufs), so it can be freed/relallocated independently
 // of the model weights.
 //
+
+static void log_vram_and_sched(const char * tag, struct llama_context * lctx) {
+    size_t free_vram = 0, total_vram = 0;
+    ggml_backend_cuda_get_device_memory(0, &free_vram, &total_vram);
+    size_t used_vram = total_vram - free_vram;
+
+    size_t sched_total = 0;
+    int n_bufts = 0;
+    if (lctx) {
+        ggml_backend_sched_t sched = llama_context_get_sched(lctx);
+        if (sched) {
+            int n_backends = ggml_backend_sched_get_n_backends(sched);
+            n_bufts = n_backends;
+            for (int i = 0; i < n_backends; i++) {
+                ggml_backend_t backend = ggml_backend_sched_get_backend(sched, i);
+                size_t buf_size = ggml_backend_sched_get_buffer_size(sched, backend);
+                sched_total += buf_size;
+            }
+        }
+    }
+
+    fprintf(stderr, "[gpu_swap] %s: VRAM used=%zu MiB free=%zu MiB sched_bufs=%zu MiB backends=%d\n",
+            tag,
+            used_vram / (1024 * 1024),
+            free_vram / (1024 * 1024),
+            sched_total / (1024 * 1024),
+            n_bufts);
+}
 
 gpu_swap_state gpu_swap_manager::get_state() const {
     return state;
@@ -48,6 +77,8 @@ bool gpu_swap_manager::swap_to_mmproj_gpu(struct mtmd_context * /*mctx*/,
         return false;
     }
 
+    log_vram_and_sched("before_offload", lctx);
+
     state = gpu_swap_state::TRANSITIONING;
 
     const int64_t t_start = ggml_time_us();
@@ -71,6 +102,8 @@ bool gpu_swap_manager::swap_to_mmproj_gpu(struct mtmd_context * /*mctx*/,
         // buffer fits alongside the projector weights.
         ggml_backend_sched_free_buffers(llama_context_get_sched(lctx));
     }
+
+    log_vram_and_sched("after_offload", lctx);
 
     state = gpu_swap_state::MMPROJ_ON_GPU;
 
@@ -97,6 +130,8 @@ bool gpu_swap_manager::swap_to_model_gpu(struct mtmd_context * /*mctx*/,
         return false;
     }
 
+    log_vram_and_sched("before_restore", lctx);
+
     state = gpu_swap_state::TRANSITIONING;
 
     const int64_t t_start = ggml_time_us();
@@ -109,8 +144,13 @@ bool gpu_swap_manager::swap_to_model_gpu(struct mtmd_context * /*mctx*/,
     }
 
     if (lctx) {
-        ggml_backend_sched_reset(llama_context_get_sched(lctx));
+        // Force the scheduler to re-reserve with the expected buffer sizes.
+        // Without this each swap cycle grows the compute buffer (confirmed:
+        // 35 MiB expected vs 154 MiB actual after a session with images).
+        llama_context_sched_update(lctx);
     }
+
+    log_vram_and_sched("after_restore", lctx);
 
     state = gpu_swap_state::MODEL_ON_GPU;
 

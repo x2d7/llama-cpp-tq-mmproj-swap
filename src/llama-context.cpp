@@ -683,6 +683,15 @@ void llama_context::sched_reserve() {
             __func__, (t_end_us - t_start_us)/1000.0, ggml_backend_sched_get_n_copies(sched.get()));
 }
 
+void llama_context::sched_release() {
+    sched_need_reserve = true;
+    // Reset clears tensor backend assignments; sched_reserve re-estimates them.
+    if (sched) {
+        ggml_backend_sched_reset(sched.get());
+    }
+    sched_reserve();
+}
+
 void llama_context::synchronize() {
     if (!sched) {
         return;
@@ -733,8 +742,7 @@ ggml_backend_sched_t llama_context::get_sched() const {
 // Used after GPU swap operations to update tensor location tracking
 void llama_context_sched_update(struct llama_context * ctx) {
     if (!ctx) return;
-    ggml_backend_sched_reset(ctx->get_sched());
-    ctx->sched_reserve();
+    ctx->sched_release();
 }
 
 ggml_backend_sched_t llama_context_get_sched(struct llama_context * ctx) {
