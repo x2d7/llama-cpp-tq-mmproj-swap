@@ -602,6 +602,8 @@ struct server_prompt {
 
     std::list<common_prompt_checkpoint> checkpoints;
 
+    int64_t last_access_us = 0; // last access time for TTL eviction (ggml_time_us())
+
     size_t size() const {
         size_t res = 0;
 
@@ -623,14 +625,16 @@ struct server_prompt {
             tokens.clone(),
             data,
             checkpoints,
+            0,
         };
     }
 };
 
 struct server_prompt_cache {
-    server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
+    server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens, int64_t limit_ttl_seconds = -1) {
         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
         this->limit_tokens = limit_tokens;
+        this->limit_ttl_us = limit_ttl_seconds > 0 ? limit_ttl_seconds * 1000000 : 0;
     }
 
     std::list<server_prompt> states;
@@ -640,6 +644,9 @@ struct server_prompt_cache {
 
     // in tokens, 0 = no limit
     size_t limit_tokens = 0;
+
+    // in microseconds, 0 = no TTL eviction
+    int64_t limit_ttl_us = 0;
 
     size_t size() const;
 

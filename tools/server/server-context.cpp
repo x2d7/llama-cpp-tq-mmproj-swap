@@ -1287,7 +1287,11 @@ private:
             }
             SRV_INF("%s", "use `--cache-ram 0` to disable the prompt cache\n");
 
-            prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx);
+            if (params_base.cache_ttl_seconds > 0) {
+                SRV_INF("prompt cache TTL: %d seconds\n", params_base.cache_ttl_seconds);
+            }
+
+            prompt_cache = std::make_unique<server_prompt_cache>(params_base.cache_ram_mib, n_ctx, params_base.cache_ttl_seconds);
         } else {
             SRV_INF("%s", "prompt cache is disabled - use `--cache-ram N` to enable it\n");
         }

@@ -2006,6 +2006,9 @@ size_t server_prompt_cache::n_tokens() const {
 }
 
 server_prompt * server_prompt_cache::alloc(const server_prompt & prompt, size_t state_size_tgt, size_t state_size_dft) {
+    // sweep expired TTL entries before any operation
+    update();
+
     // first check if the current state is contained fully in the cache
     for (auto it = states.begin(); it != states.end(); ++it) {
         const int cur_lcp_len = it->tokens.get_common_prefix(prompt.tokens);
@@ -2055,12 +2058,16 @@ server_prompt * server_prompt_cache::alloc(const server_prompt & prompt, size_t 
             /*.drft =*/ std::move(state_data_dft),
         },
         /*.checkpoints =*/ prompt.checkpoints,
+        /*.last_access_us =*/ ggml_time_us(),
     });
 
     return &states.back();
 }
 
 bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tokens_new, llama_context * ctx_tgt, llama_context * ctx_dft, int32_t id_slot) {
+    // sweep expired TTL entries before looking for a match
+    update();
+
     const int lcp_best = prompt.tokens.get_common_prefix(tokens_new);
 
     float f_keep_best = prompt.tokens.size() > 0 ? float(lcp_best) / prompt.tokens.size() : -1.0f; // empty slot: any cache entry wins
@@ -2136,6 +2143,23 @@ bool server_prompt_cache::load(server_prompt & prompt, const server_tokens & tok
 }
 
 void server_prompt_cache::update() {
+    // TTL eviction: remove entries that have not been accessed within the TTL
+    if (limit_ttl_us > 0) {
+        const int64_t now = ggml_time_us();
+        for (auto it = states.begin(); it != states.end();) {
+            if (states.size() <= 1) {
+                break;
+            }
+            if (now - it->last_access_us >= limit_ttl_us) {
+                SRV_INF(" - cache TTL expired, removing entry (idle %.1f s, tokens=%d)\n",
+                        (double)(now - it->last_access_us) / 1000000.0, it->n_tokens());
+                it = states.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
     if (limit_size > 0) {
         // always keep at least one state, regardless of the limits
         while (states.size() > 1 && size() > limit_size) {
