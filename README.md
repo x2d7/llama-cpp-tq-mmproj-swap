@@ -1,3 +1,43 @@
+## `--mmproj-gpu-swap`
+
+> Made for personal use. Tested on Qwen3.5/3.6 only with RTX 5060 Ti (16 GB). Result may vary in other configurations.
+
+This fork adds `--mmproj-gpu-swap`: during image encoding, the mmproj (vision encoder) is loaded to GPU only for the encode phase, then swapped back to CPU. VRAM for the projector is freed by moving KV cache buffers to host RAM. After encoding, KV cache buffers are restored to GPU.
+
+On 16 GB cards with a 27B model and image-heavy contexts, the default behavior (mmproj pinned on GPU) can OOM. With `--mmproj-gpu-swap` the projector memory is transient — present only during encode, freed immediately after.
+
+### Speed comparison (1920x1080 png, Qwen3.6-27B, RTX 5060 Ti)
+
+| Mode | Time per cold image |
+|---|---|
+| GPU mmproj (no swap) | ~3.1 s |
+| GPU mmproj (with `--mmproj-gpu-swap`) | ~3.1 s + ~1 s swap |
+| CPU mmproj (`--no-mmproj-offload`) | ~137 s |
+
+Swap overhead is ~1 s for the full cycle (free KV buffers, reload mmproj to GPU, swap mmproj back to CPU, restore KV buffers). The encode itself is identical with or without swap. Overhead is paid once per request, not per image — multiple images share the same swap cycle.
+
+CPU-only encoding is measured on an i3-8100; on a fast CPU the gap would be smaller. This feature targets imbalanced configurations (strong GPU + weak CPU) where VRAM is the bottleneck but CPU encoding is too slow.
+
+### How it works
+
+1. Free KV cache buffers (VRAM becomes available for mmproj)
+2. Load mmproj weights to GPU
+3. Encode image on GPU
+4. Unload mmproj weights from GPU
+5. Restore KV cache buffers to GPU
+
+Steps 1-2 and 4-5 take ~1 s total. Model layers stay on GPU at all times.
+
+### Usage
+
+```
+llama-server --mmproj /path/to/mmproj-BF16.gguf --mmproj-gpu-swap
+```
+
+---
+
+*Everything below this line is upstream TurboQuant+/llama.cpp content.*
+
 # llama.cpp + TurboQuant+
 
 > Production-grade KV-cache and weight quantization for llama.cpp, with cross-backend kernel support for Apple Silicon, NVIDIA CUDA, AMD ROCm, and Vulkan.
@@ -13,15 +53,6 @@ A fork of [ggml-org/llama.cpp](https://github.com/ggml-org/llama.cpp) integratin
 TurboQuant+ is inspired by Google's original **TurboQuant** paper (ICLR 2026), which introduced Walsh-Hadamard-rotated polar codebook quantization for KV cache and demonstrated 4.6× compression at ~1% PPL loss. This project extends that foundation substantially — adding the asymmetric K/V policy (V is free, K is everything), layer-aware Boundary V protection, attention-gated sparse V dequantization, the `TQ3_1S` / `TQ4_1S` weight quantization formats, the `turbo2` / `turbo4` tier variants, the cross-backend kernel coverage (CUDA `dp4a`, HIP/ROCm RDNA/CDNA, Vulkan coopmat, Metal TurboFlash + V2.1 fused kernels), and a body of model-family-specific quality and operational fixes. The trailing `+` denotes that ongoing extension work; the original TurboQuant codec remains the foundation.
 
 This fork is additive: every existing llama.cpp quantization, model, and backend continues to work unchanged. New types are opt-in via the standard `--cache-type-k` / `--cache-type-v` and `llama-quantize` interfaces.
-
-## Production deployments
-
-This fork's TurboQuant integration is used in:
-
-- [**LocalAI**](https://localai.io) — drop-in OpenAI-compatible local inference server
-- [**Chronara**](https://chronara.io) — quantum-safe fintech infrastructure with AI-driven networks
-- [**AtomicChat**](https://atomic.chat/) — on-device chat application
-- and other downstream projects
 
 ## Status
 
