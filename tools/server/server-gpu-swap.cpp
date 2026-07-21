@@ -47,6 +47,13 @@ static void log_vram_and_sched(const char * tag, struct llama_context * lctx) {
             n_bufts);
 }
 
+void gpu_swap_manager::reset() {
+    std::lock_guard<std::mutex> lock(mtx);
+    state = gpu_swap_state::MODEL_ON_GPU;
+    enabled = false;
+    swap_stats = {};
+}
+
 gpu_swap_state gpu_swap_manager::get_state() const {
     return state;
 }

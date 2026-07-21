@@ -866,6 +866,8 @@ private:
         mctx = nullptr;
 
         llama_batch_free(batch);
+
+        swap_mgr.reset();
     }
 
     void handle_sleeping_state(bool new_state) {

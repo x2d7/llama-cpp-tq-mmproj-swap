@@ -49,6 +49,8 @@ struct gpu_swap_manager {
                            struct llama_model * model,
                            struct llama_context * lctx);
 
+    void reset();
+
     gpu_swap_state get_state() const;
     void print_stats() const;
 };
