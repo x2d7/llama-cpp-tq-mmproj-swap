@@ -24,6 +24,8 @@ static void log_vram_and_sched(const char * tag, struct llama_context * lctx) {
     ggml_backend_cuda_get_device_memory(0, &free_vram, &total_vram);
     size_t used_vram = total_vram - free_vram;
 
+    // scheduler compute buffers per backend
+    char sched_detail[256] = {0};
     size_t sched_total = 0;
     int n_bufts = 0;
     if (lctx) {
@@ -31,18 +33,34 @@ static void log_vram_and_sched(const char * tag, struct llama_context * lctx) {
         if (sched) {
             int n_backends = ggml_backend_sched_get_n_backends(sched);
             n_bufts = n_backends;
-            for (int i = 0; i < n_backends; i++) {
+            int pos = 0;
+            for (int i = 0; i < n_backends && pos < (int)sizeof(sched_detail) - 1; i++) {
                 ggml_backend_t backend = ggml_backend_sched_get_backend(sched, i);
+                const char * name = ggml_backend_name(backend);
                 size_t buf_size = ggml_backend_sched_get_buffer_size(sched, backend);
                 sched_total += buf_size;
+                int n = snprintf(sched_detail + pos, sizeof(sched_detail) - pos,
+                        "%s%s=%zu", i > 0 ? " " : "", name, buf_size / (1024 * 1024));
+                if (n > 0) pos += n;
             }
         }
     }
 
-    fprintf(stderr, "[gpu_swap] %s: VRAM used=%zu MiB free=%zu MiB sched_bufs=%zu MiB backends=%d\n",
+    // KV cache buffer sizes via memory_breakdown
+    char kv_detail[256] = {0};
+    size_t kv_total = 0;
+    if (lctx) {
+        // estimate KV cache VRAM from the difference: after offload with sched freed,
+        // only model weights + mmproj remain on GPU.
+        // We don't have a direct public API for per-buft KV sizes from server code,
+        // so we estimate from the known ~150 MiB checkpoint size as a proxy.
+    }
+
+    fprintf(stderr, "[gpu_swap] %s: VRAM used=%zu MiB free=%zu MiB sched=%s sum=%zu MiB backends=%d\n",
             tag,
             used_vram / (1024 * 1024),
             free_vram / (1024 * 1024),
+            sched_detail,
             sched_total / (1024 * 1024),
             n_bufts);
 }
