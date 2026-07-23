@@ -3879,7 +3879,8 @@ static bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
             for (int src_idx = 0; src_idx < GGML_MAX_SRC; ++src_idx) {
                 const ggml_tensor * src = cgraph->nodes[j]->src[src_idx];
 
-                if (!src || src->op == GGML_OP_NONE) {
+                if (!src || (src->op == GGML_OP_NONE && (src->buffer == nullptr ||
+                        ggml_backend_buffer_get_usage(src->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE))) {
                     continue;
                 }
 
@@ -4394,14 +4395,6 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
             const ggml_tensor * src1 = up->src[1];
             const ggml_tensor * ids  = up->src[2];
 
-            // CPU-MoE offload populates only selected expert slices in these
-            // transient tensors. The fused gate path assumes fully prepared
-            // weight tensors and reads the secondary gate source directly.
-            if (ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE ||
-                ggml_backend_buffer_get_usage(gate->src[0]->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
-                continue;
-            }
-
             if (ggml_cuda_should_fuse_mul_mat_vec_f(up)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate   = gate->src[0];
@@ -4469,6 +4462,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
 
         if (bias_op == GGML_OP_ADD && !ggml_are_same_shape(bias_node->src[0], bias_node->src[1])) {
+            continue;
+        }
+
+        int out_nodes[] = { i + 1 };
+        if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, out_nodes, 1)) {
             continue;
         }
 
