@@ -1,73 +1,98 @@
 # Laguna Optimization Notes
 
-System under test:
+## System Under Test
 
 - GPU: RTX 5060 Ti, 16 GiB VRAM
-- CPU: i3-8100, 4 cores
+- CPU: Intel i3-8100, 4 cores
 - RAM: 16 GiB plus 8 GiB swap
-- Model: `Laguna-S-2.1-UD-IQ2_XXS.gguf` (35 GiB)
+- Storage: SATA SSD, btrfs
+- Board: ASUS PRIME H310M-K, BIOS 3204
+- Model: `Laguna-S-2.1-UD-IQ2_XXS.gguf` (34.63 GiB)
 
-## Baseline
+## Recommended Configuration
 
-The stable server configuration is:
-
-```sh
-GGML_OP_OFFLOAD_MIN_BATCH=1 TURBO_AUTO_ASYMMETRIC=0 \
-build/bin/llama-server -m /home/cyrsia/adisk/models/Laguna/Laguna-S-2.1-UD-IQ2_XXS.gguf \
-  -ngl all -ncmoe 32 -c 1024 -b 64 -ub 32 -t 4 -tb 4 \
-  -ctk turbo3 -ctv turbo3 -fa on --fit off --no-warmup \
-  -cram 0 -ctxcp 0 -np 1 --host 127.0.0.1 --port 8088 --no-ui \
-  --log-file /tmp/llama_server.log
+```bash
+GGML_OP_OFFLOAD_MIN_BATCH=1 \
+TURBO_AUTO_ASYMMETRIC=0 \
+GGML_SCHED_MOE_GROUP_MB=768 \
+GGML_SCHED_MOE_WILLNEED=1 \
+GGML_SCHED_MOE_WILLNEED_ASYNC=1 \
+GGML_EXPERT_CACHE_MB=512 \
+build/bin/llama-server \
+  -m /path/to/Laguna-S-2.1-UD-IQ2_XXS.gguf \
+  -ngl all -ncmoe 32 \
+  -c 1024 -b 64 -ub 32 \
+  -t 4 -tb 4 \
+  -ctk turbo3 -ctv turbo3 \
+  -fa on --fit off --no-warmup \
+  -cram 0 -ctxcp 0 -np 1 \
+  --host 127.0.0.1 --port 8088 --no-ui
 ```
 
-`-ncmoe` means "first N MoE layers on CPU". It is required for the 35 GiB model to fit, but GPU offload is requested for eligible CPU-resident MoE operations with `GGML_OP_OFFLOAD_MIN_BATCH=1`.
+`-ncmoe 32` keeps the first 32 MoE layers CPU-resident so this model fits on a 16 GiB GPU. `GGML_OP_OFFLOAD_MIN_BATCH=1` still allows eligible routed MoE operations to execute on CUDA. The first decode tokens train the bounded VRAM expert cache, so the first request is not representative of steady performance.
 
-| Configuration | VRAM after load | Prompt throughput | Decode throughput | Outcome |
-| --- | ---: | ---: | ---: | --- |
-| `-ncmoe 30` | 15.77 GiB | N/A | N/A | Model loads but inference fails creating cuBLAS due to only 72 MiB free. |
-| `-ncmoe 31` | 15.08 GiB | 0.47 t/s | 0.18 t/s | Stable on a short test with 762 MiB free. |
-| `-ncmoe 32` baseline | 14.39 GiB | 0.42 t/s | 0.188 t/s | Stable. |
-| 512 MiB expert-cache experiment | 14.96 GiB | 0.41 t/s | 0.204 t/s | Stable; needs cache-path verification. |
-| Corrected cache graph scan | 14.96 GiB | 0.38 t/s | 0.209 t/s | Stable; best observed decode so far. |
-| `-ncmoe 30`, `-c 256`, `-b 32`, `-ub 16` | 15.75 GiB | 0.29 t/s | 0.210 t/s | Correct output; current fast stable server. |
-| `-ncmoe 30`, contiguous selected-expert copies | 15.75 GiB | 0.28-0.32 t/s | 0.242 t/s | Correct output; best decode result on current PCIe link. |
-| `-ncmoe 31`, `-c 256`, `-b 64`, `-ub 64` | 15.07 GiB | 0.691 t/s | 0.178 t/s | Correct output; best encode/prefill result. |
-| `-ncmoe 31` direct no-cache control, 16 generated tokens | 15.09 GiB | 0.147 t/s | 0.187 t/s | Correct output. |
-| `-ncmoe 31`, 512 MiB predictive VRAM cache, 16 generated tokens | 15.59 GiB | 0.158 t/s | 0.236 t/s | Correct output; 26.1% faster than the direct control. |
-| `-ncmoe 31`, 640 MiB predictive VRAM cache, 16 generated tokens | 15.80 GiB | 0.103 t/s | 0.234 t/s | Correct output, but only 48 MiB free VRAM and no gain over 512 MiB. |
-| `-ncmoe 30`, `-b 16`, `-ub 8`, 64 MiB predictive VRAM cache | 15.82 GiB | 0.108 t/s | 0.214 t/s | Correct output, but slower than the 0.242 t/s no-cache `-ncmoe 30` configuration and only 10 MiB free VRAM. |
+## Runtime Controls
 
-## Findings
+| Setting | Description |
+|---|---|
+| `GGML_SCHED_MOE_GROUP_MB=768` | Groups CPU-mapped gate/up/down weights only when they share the same router tensor and fit the staging budget. |
+| `GGML_SCHED_MOE_WILLNEED=1` | Calls Linux `MADV_WILLNEED` for the exact selected mmap ranges before H2D staging. |
+| `GGML_SCHED_MOE_WILLNEED_ASYNC=1` | Prefetches grouped gate/up/down ranges concurrently and overlaps remaining prefetch work with current staging. |
+| `GGML_EXPERT_CACHE_MB=512` | Keeps frequent expert slices in VRAM and uses D2D copies on hits. |
+| `GGML_EXPERT_CACHE_DEBUG=1` | Optional per-graph cache and transfer diagnostics. Do not enable for quiet production runs. |
 
-- The model's expert tensors are `IQ2_XXS` and `IQ3_XXS`, which CUDA supports for `MUL_MAT_ID`.
-- The GPU remains underutilized because expert routing and cross-backend copies serialize work; CPU compute and pageable mmap reads can still occur when offload assignment misses.
-- mmap model pages are held in Linux file cache. Process RSS of 4-6 GiB does not include all cached model pages; `free -h` showed about 13 GiB in `buff/cache`. This cache is reclaimable and may shrink under pressure.
-- `--mmproj-swap` swaps the KV cache for vision encoding. It does not implement MoE expert swapping.
-- The static memory map is 23,155.57 MiB CPU-mapped model weights, 13,907.58 MiB CUDA model weights, 30.72 MiB CUDA KV, and 299.95 MiB CUDA compute staging in the normal `-ncmoe 32` configuration. The shrinking process RSS is Linux reclaiming clean mmap page-cache pages.
-- A runtime transfer trace found roughly 600-800 MiB of selected expert H2D traffic per decode graph. A persistent expert cache can replace some of that with D2D copies, but indiscriminate LRU replacement caused GPU synchronizations and degraded throughput.
-- Eight decode steps showed layer-specific temporal locality: consecutive tokens reused 3.61 of 10 routed experts on average. The cache now ranks entries by observed per-layer expert frequency and, when full, reuses only a same-sized buffer holding the least-frequent and oldest entry. This avoids GPU allocation/free churn while replacing weaker predictions with stronger ones.
-- With a 512 MiB VRAM cache, steady-state decode graphs reduced H2D traffic from about 809 MiB to 534-575 MiB, replacing 291-399 MiB with D2D copies. The direct 16-token A/B improved decode from 0.187 t/s to 0.236 t/s with identical output.
-- Once the VRAM cache is trained, batched prompt graphs now probe it read-only: they may use resident high-frequency experts, but never insert broad prompt working sets or evict decode entries. A different-prompt probe reduced one observed prompt graph from 2,948 MiB to 2,352 MiB of H2D traffic and a following decode graph from 809 MiB to about 700 MiB. This needs broader prompt diversity before being treated as a stable throughput number.
-- The scheduler normally creates 95 CUDA graph splits: one initial CUDA split, then one split for each CPU-mapped gate/up/down expert tensor in blocks 1-31. This is intentional so one transient staging allocation can be reused.
-- The decisive hardware finding is PCIe negotiation: `nvidia-smi` reports current `Gen1 x2`, with maximum `Gen2 x8`. This is the dominant bottleneck for 600-800 MiB expert transfers per decode token. Fix slot seating, riser/adapter, BIOS lane configuration, or link training before expecting software changes to reach their potential.
+The `WILLNEED` path is Linux-only. Other platforms retain the existing selected-expert transfer behavior.
 
-## Current Work
+## Validated Results
 
-`ggml-backend.cpp` now contains an opt-in bounded expert cache controlled by:
+All rows below produced correct output. Page-cache state changes absolute numbers, so comparisons should use the same loaded server whenever possible.
 
-```sh
-GGML_EXPERT_CACHE_MB=512
-GGML_EXPERT_CACHE_DEBUG=1
-```
+| Configuration | Prompt throughput | Decode throughput | Notes |
+|---|---:|---:|---|
+| Historical correct direct control, `-ncmoe 31` | 0.147 t/s | 0.187 t/s | 16 generated tokens, no predictive cache. |
+| Contiguous selected copies, `-ncmoe 30` | 0.28-0.32 t/s | 0.242 t/s | Previous best correct decode result. |
+| Exact synchronous `WILLNEED`, short cold request | 0.307 t/s | 0.462 t/s | Disk amplification removed, but reads and staging remained serialized. |
+| Async `WILLNEED`, short cold request | 0.399 t/s | 0.713 t/s | Gate/up/down prefetch overlap enabled. |
+| Async `WILLNEED`, no VRAM cache, 32 generated tokens | 1.267 t/s | 0.816 t/s | Repeated prompt on a warmed server. |
+| Async `WILLNEED` plus trained 512 MiB cache, 32 tokens | 0.768 t/s | 1.117 t/s | Deterministic `The quick brown fox` test. |
+| Different 11-token prompt plus trained cache, 32 tokens | 1.143 t/s | 1.017 t/s | Coherent output on different expert routes. |
 
-The cache retains selected expert matrix slices in VRAM and copies them device-to-device into the existing full-layout staging tensor on hits. The 512 MiB setting is currently the safe optimum for `-ncmoe 31`; 640 MiB leaves too little headroom and does not improve throughput. The warm-RAM tier remains experimental.
+The 512 MiB cache used about 15.37 GiB total VRAM and left roughly 478 MiB free. Earlier 640 MiB tests left unsafe headroom and did not improve throughput.
 
-## Rejected Experiment
+## Correctness Fixes
 
-`GGML_SCHED_MOE_GROUP_MB=768` grouped gate/up/down tensors and reduced graph splits from 95 to 33, with a 692.20 MiB CUDA compute buffer. It reached 0.292 t/s once, but generated corrupted text. A 400 MiB gate/up-only grouping also corrupted output. The grouped scheduler path remains disabled by default and must not be used until transient buffer lifetimes and router-ID readiness are made explicit.
+The original grouped experiment reduced scheduler splits from about 95 to 33 but generated corrupted output. The corruption was not a numerical precision issue. CUDA's fused `MUL_MAT_ID + MUL_MAT_ID + GLU` path could read transient gate/up staging buffers after the allocator had reused their visible lifetime.
 
-The corruption was traced to CUDA's fused `MUL_MAT_ID + MUL_MAT_ID + GLU` path reading a secondary partially staged gate tensor. A narrow padding fix was insufficient. The current code guards fusion for compute-buffer staging tensors while retaining normal resident-weight fusion; grouped scheduling still requires further correctness/performance validation.
+The corrected path now:
 
-The grouped-split investigation found the remaining invariant: transient selected-expert staging tensors are not valid inputs to the fused gate/up path. Grouping must either use a dedicated packed-buffer kernel or explicitly bypass that fusion while preserving all other CUDA fusions.
+- Groups only gate/up/down inputs that share the exact same router tensor.
+- Adds allocator-only dependencies that keep staged fused inputs live through GLU destination allocation.
+- Includes transient compute-buffer sources in CUDA fusion overlap validation.
+- Keeps one destination-reuse wait per grouped router and relies on disjoint, stream-ordered staging for the remaining weights.
+- Preserves the fused CUDA path when its memory ranges are safe.
 
-An opt-in experiment that skipped the scheduler's host-side synchronization before weight staging preserved output but reduced decode from 0.236 to 0.228 t/s, so it was removed. The synchronization is not currently a proven bottleneck on the CUDA stream configuration used here.
+The deterministic continuation ` jumps over the lazy dog` remained stable across short and long tests after these changes.
+
+## Storage and Transfer Findings
+
+- One correct decode graph selects about 836 MiB of expert data before cache hits.
+- The old cold path spent hundreds of milliseconds per layer inside pageable H2D submission while selected mmap pages faulted from disk.
+- A 5-token test requested about 5.5 GiB of selected expert H2D data but caused about 25.3 GiB of physical reads under broad sequential readahead.
+- Exact `MADV_WILLNEED` reduced the same request to about 5.52 GiB of physical reads.
+- Async prefetch reduced the critical prefetch wait further by loading gate/up/down ranges concurrently.
+- Once trained, the 512 MiB VRAM cache commonly reduces decode H2D from 836 MiB to about 500-730 MiB and replaces the rest with D2D traffic.
+- Prompt batches probe the trained cache but do not insert or evict entries because their broad expert union would destroy decode locality.
+
+## PCIe Limit
+
+The GPU reports a capability of 32.0 GT/s x8 and the CPU root port supports up to x16, but this machine currently trains the link as x2. It idles at 2.5 GT/s x2 and reaches only 5.0 GT/s x2 under inference load.
+
+At PCIe Gen2 x2, theoretical payload bandwidth is roughly 0.93 GiB/s. This explains why a hot short decode can exceed 1 token/s but long generation remains sensitive to any disk misses. The old corrupted 4 t/s result is not achievable on this link with the correct transfer volume. Restoring x8 link width, using faster model storage, or adding enough RAM to retain the CPU-mapped expert working set should raise the ceiling substantially.
+
+## Operational Notes
+
+- Do not globally evict the filesystem cache between normal runs.
+- Do not apply a whole-file random mmap policy. It made cold prompt processing dramatically slower on this btrfs/SATA setup.
+- The first request trains the VRAM cache and is expected to be slower.
+- `GGML_SCHED_TRACE_FILE` synchronizes traced splits and distorts throughput. Use it only for bounded diagnostics.
+- The warm pinned-RAM cache remains experimental and was inferior to exact readahead plus the Linux page cache on this 16 GiB system.

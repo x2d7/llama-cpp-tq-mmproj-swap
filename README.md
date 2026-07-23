@@ -34,6 +34,87 @@ Steps 1-2 and 4-5 take ~1 s total. Model layers stay on GPU at all times.
 llama-server --mmproj /path/to/mmproj-BF16.gguf --mmproj-gpu-swap
 ```
 
+## Laguna streamed MoE offload
+
+This fork also contains an opt-in streamed MoE path tuned for Laguna-S-2.1 on Linux and CUDA. It keeps the non-expert model on the GPU, leaves the large expert tensors mmap-backed on the CPU, transfers only the experts selected by the router, and keeps frequently reused experts in a bounded VRAM cache.
+
+The configuration below was validated with correct deterministic output on:
+
+- RTX 5060 Ti 16 GiB
+- Intel i3-8100, 4 cores
+- 16 GiB RAM
+- SATA SSD with btrfs
+- `Laguna-S-2.1-UD-IQ2_XXS.gguf` (34.63 GiB)
+
+### Build
+
+```bash
+cmake -B build -DGGML_CUDA=ON
+cmake --build build --target llama-server -j
+```
+
+### Recommended server command
+
+Replace `/path/to/Laguna-S-2.1-UD-IQ2_XXS.gguf` with the local model path.
+
+```bash
+GGML_OP_OFFLOAD_MIN_BATCH=1 \
+TURBO_AUTO_ASYMMETRIC=0 \
+GGML_SCHED_MOE_GROUP_MB=768 \
+GGML_SCHED_MOE_WILLNEED=1 \
+GGML_SCHED_MOE_WILLNEED_ASYNC=1 \
+GGML_EXPERT_CACHE_MB=512 \
+build/bin/llama-server \
+  -m /path/to/Laguna-S-2.1-UD-IQ2_XXS.gguf \
+  -ngl all -ncmoe 32 \
+  -c 1024 -b 64 -ub 32 \
+  -t 4 -tb 4 \
+  -ctk turbo3 -ctv turbo3 \
+  -fa on --fit off --no-warmup \
+  -cram 0 -ctxcp 0 -np 1 \
+  --host 127.0.0.1 --port 8088 --no-ui
+```
+
+### What the settings do
+
+| Setting | Purpose |
+|---|---|
+| `GGML_OP_OFFLOAD_MIN_BATCH=1` | Allows eligible CPU-resident MoE operations to execute on CUDA, including decode batches. |
+| `TURBO_AUTO_ASYMMETRIC=0` | Keeps the explicitly requested `turbo3` K/V configuration unchanged. |
+| `GGML_SCHED_MOE_GROUP_MB=768` | Groups gate/up/down weights sharing one router into a single scheduler split. The tested Laguna layer fits inside this budget. |
+| `GGML_SCHED_MOE_WILLNEED=1` | Requests only the selected mmap ranges before CUDA staging instead of relying on broad sequential readahead. Linux only. |
+| `GGML_SCHED_MOE_WILLNEED_ASYNC=1` | Prefetches the grouped gate/up/down ranges concurrently and overlaps later prefetches with the current H2D copy. Linux only. |
+| `GGML_EXPERT_CACHE_MB=512` | Reserves up to 512 MiB of VRAM for frequently reused expert slices and replaces repeat H2D transfers with D2D copies. |
+| `-ncmoe 32` | Keeps the first 32 MoE layers CPU-resident. This value is specific to the tested Laguna model and 16 GiB GPU. |
+| `-ngl all` | Offloads every remaining eligible layer to CUDA. |
+
+The first generated tokens train the expert cache, so the first request is slower. Prompt batches may read an already-trained cache but do not fill it with their broad working set. On the tested 16 GiB card, the 512 MiB cache used about 15.37 GiB total VRAM and left roughly 478 MiB free. Larger cache budgets did not improve earlier tests and left unsafe headroom.
+
+### Measured results
+
+These numbers depend strongly on page-cache state, storage, and PCIe link training.
+
+| Test | Prompt throughput | Decode throughput | Result |
+|---|---:|---:|---|
+| 5-token prompt, 32 generated tokens, trained cache | 0.77 t/s | 1.12 t/s | Correct deterministic output |
+| Different 11-token prompt, 32 generated tokens | 1.14 t/s | 1.02 t/s | Correct coherent output |
+
+The same machine originally decoded at roughly 0.15-0.24 t/s on the correct streamed path. The optimized path reduces scheduler splits from about 95 to 33, removes redundant grouped-upload waits, issues exact selected-range prefetches, overlaps storage reads, and reduces steady decode H2D traffic from about 836 MiB to roughly 500-730 MiB when the VRAM cache hits.
+
+### Hardware caveat
+
+The tested GPU currently negotiates only PCIe Gen2 x2 under load even though the GPU supports x8. This is the remaining dominant decode limit. A correctly trained x8 link, more RAM, or faster model storage should improve both cold prompt evaluation and decode substantially.
+
+Optional cache diagnostics:
+
+```bash
+GGML_EXPERT_CACHE_DEBUG=1
+```
+
+This prints per-graph cache hit/miss counts and H2D/D2D traffic. Do not enable it for normal quiet operation.
+
+See [`docs/laguna-optimization.md`](docs/laguna-optimization.md) for the investigation history, correctness failure analysis, and detailed benchmark notes.
+
 ---
 
 *Everything below this line is upstream TurboQuant+/llama.cpp content.*
