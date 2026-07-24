@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <charconv>
 #include <future>
 #include <unordered_map>
 #include <utility>
@@ -806,6 +807,11 @@ using ggml_backend_sched_expert_frequency = std::unordered_map<
     uint64_t,
     ggml_backend_sched_expert_key_hash>;
 
+using ggml_backend_sched_expert_priority = std::unordered_map<
+    ggml_backend_sched_expert_key,
+    double,
+    ggml_backend_sched_expert_key_hash>;
+
 struct ggml_backend_sched {
     bool is_reset; // true if the scheduler has been reset since the last graph split
     bool is_alloc;
@@ -861,6 +867,7 @@ struct ggml_backend_sched {
         ggml_backend_buffer_t buffer;
         uint64_t last_use;
         uint64_t frequency;
+        double priority;
     };
 
     struct expert_warm_entry {
@@ -888,6 +895,9 @@ struct ggml_backend_sched {
     uint64_t expert_bytes_d2d;
     int expert_cache_debug;
     ggml_backend_sched_expert_frequency * expert_frequency;
+    ggml_backend_sched_expert_priority * expert_priority;
+    double expert_cache_decay;
+    bool expert_cache_decode_only;
     size_t moe_group_budget;
     bool moe_willneed;
     bool moe_willneed_async;
@@ -958,14 +968,35 @@ static uint64_t ggml_backend_sched_expert_frequency_add(
         const struct ggml_tensor * host_tensor,
         int backend_id,
         int32_t expert_id,
-        uint64_t count) {
+        uint64_t count,
+        double * priority) {
     if (sched->expert_frequency == NULL) {
+        *priority = 0.0;
         return 0;
     }
 
     const ggml_backend_sched_expert_key key = { host_tensor, backend_id, expert_id };
+    if (count == 0) {
+        const auto frequency_it = sched->expert_frequency->find(key);
+        const uint64_t frequency = frequency_it != sched->expert_frequency->end() ? frequency_it->second : 0;
+        if (sched->expert_priority != NULL) {
+            const auto priority_it = sched->expert_priority->find(key);
+            *priority = priority_it != sched->expert_priority->end() ? priority_it->second : 0.0;
+        } else {
+            *priority = frequency;
+        }
+        return frequency;
+    }
+
     uint64_t & frequency = (*sched->expert_frequency)[key];
     frequency += count;
+    if (sched->expert_priority != NULL) {
+        double & score = (*sched->expert_priority)[key];
+        score += count;
+        *priority = score;
+    } else {
+        *priority = frequency;
+    }
     return frequency;
 }
 
@@ -975,13 +1006,15 @@ static struct ggml_backend_sched::expert_cache_entry * ggml_backend_sched_expert
         int backend_id,
         int32_t expert_id,
         size_t size,
-        uint64_t frequency) {
+        uint64_t frequency,
+        double priority) {
     for (size_t i = 0; i < sched->expert_cache_count; ++i) {
         struct ggml_backend_sched::expert_cache_entry * entry = &sched->expert_cache[i];
         if (entry->host_tensor == host_tensor && entry->backend_id == backend_id &&
             entry->expert_id == expert_id && entry->size == size) {
             entry->last_use = ++sched->expert_cache_clock;
             entry->frequency = frequency;
+            entry->priority = priority;
             sched->expert_cache_hits++;
             const uint64_t lookups = sched->expert_cache_hits + sched->expert_cache_misses;
             if (sched->expert_cache_debug && lookups % 512 == 0) {
@@ -1013,7 +1046,8 @@ static struct ggml_backend_sched::expert_cache_entry * ggml_backend_sched_expert
         int backend_id,
         int32_t expert_id,
         size_t size,
-        uint64_t frequency) {
+        uint64_t frequency,
+        double priority) {
     if (sched->expert_cache_budget == 0 || size > sched->expert_cache_budget) {
         return NULL;
     }
@@ -1028,13 +1062,25 @@ static struct ggml_backend_sched::expert_cache_entry * ggml_backend_sched_expert
             if (entry->backend_id != backend_id || entry->size != size) {
                 continue;
             }
-            if (victim == NULL || entry->frequency < victim->frequency ||
-                (entry->frequency == victim->frequency && entry->last_use < victim->last_use)) {
+            if (victim == NULL) {
+                victim = entry;
+            } else if (sched->expert_cache_decay > 0.0) {
+                if (entry->priority < victim->priority ||
+                    (entry->priority == victim->priority && entry->last_use < victim->last_use)) {
+                    victim = entry;
+                }
+            } else if (entry->frequency < victim->frequency ||
+                       (entry->frequency == victim->frequency && entry->last_use < victim->last_use)) {
                 victim = entry;
             }
         }
-        if (victim == NULL || frequency < victim->frequency ||
-            (frequency == victim->frequency && victim->last_use == sched->expert_cache_clock)) {
+        if (sched->expert_cache_decay > 0.0) {
+            if (victim == NULL || priority < victim->priority ||
+                (priority == victim->priority && victim->last_use == sched->expert_cache_clock)) {
+                return NULL;
+            }
+        } else if (victim == NULL || frequency < victim->frequency ||
+                   (frequency == victim->frequency && victim->last_use == sched->expert_cache_clock)) {
             return NULL;
         }
 
@@ -1042,6 +1088,7 @@ static struct ggml_backend_sched::expert_cache_entry * ggml_backend_sched_expert
         victim->expert_id = expert_id;
         victim->last_use = ++sched->expert_cache_clock;
         victim->frequency = frequency;
+        victim->priority = priority;
         sched->expert_cache_evictions++;
         return victim;
     }
@@ -1070,6 +1117,7 @@ static struct ggml_backend_sched::expert_cache_entry * ggml_backend_sched_expert
     entry->buffer = buffer;
     entry->last_use = ++sched->expert_cache_clock;
     entry->frequency = frequency;
+    entry->priority = priority;
     sched->expert_cache_bytes += size;
 
     return entry;
@@ -1976,6 +2024,24 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     const uint64_t warm_misses_start = sched->expert_warm_misses;
     const uint64_t expert_h2d_start = sched->expert_bytes_h2d;
     const uint64_t expert_d2d_start = sched->expert_bytes_d2d;
+    bool expert_routed_graph = false;
+    auto decay_expert_cache = [&]() {
+        if (!expert_routed_graph || sched->expert_priority == NULL) {
+            return;
+        }
+        for (auto it = sched->expert_priority->begin(); it != sched->expert_priority->end(); ) {
+            it->second *= sched->expert_cache_decay;
+            if (it->second < 0.01) {
+                it = sched->expert_priority->erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (size_t i = 0; i < sched->expert_cache_count; ++i) {
+            sched->expert_cache[i].priority *= sched->expert_cache_decay;
+        }
+        expert_routed_graph = false;
+    };
 
     ggml_tensor * prev_ids_tensor = nullptr;
     std::vector<int32_t> ids;
@@ -2048,6 +2114,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
                 // When offloading MoE weights, copy only the selected experts.
                 if (streamed_moe_weight) {
+                    expert_routed_graph = true;
                     const int64_t n_expert   = node->op == GGML_OP_MUL_MAT_ID ? input->ne[2] : input->ne[1];
                     const size_t expert_size = node->op == GGML_OP_MUL_MAT_ID ? input->nb[2] : input->nb[1];
 
@@ -2163,12 +2230,12 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     }
 #endif
 
-                    // Prompt batches do not insert or evict entries, but can use
-                    // already-resident experts trained by prior decode steps.
+                    // Decode-only mode keeps multi-token routed graphs on the grouped-copy path.
                     const bool cache_decode = ids_tensor->ne[1] == 1;
                     const bool cache_probe = sched->expert_cache_count > 0;
+                    const bool cache_prompt_bypass = !cache_decode && sched->expert_cache_decode_only;
 
-                    if (sched->expert_cache_budget == 0 && sched->expert_warm_budget == 0) {
+                    if ((sched->expert_cache_budget == 0 && sched->expert_warm_budget == 0) || cache_prompt_bypass) {
                         // Keep adjacent selected experts in one transfer when no
                         // persistent tier is enabled. This is the fast path used
                         // by the original scheduler.
@@ -2220,14 +2287,17 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                                 selected_count += id == expert_id;
                             }
                         }
+                        double priority = 0.0;
+                        const uint64_t frequency_count = sched->expert_cache_decode_only && !cache_decode ?
+                            0 : selected_count;
                         const uint64_t frequency = ggml_backend_sched_expert_frequency_add(
-                            sched, input, split_backend_id, expert_id, selected_count);
+                            sched, input, split_backend_id, expert_id, frequency_count, &priority);
                         const void * source_data = (const uint8_t *)input->data + expert_offset;
 
                         struct ggml_backend_sched::expert_cache_entry * entry = NULL;
                         if ((cache_decode || cache_probe) && frequency >= 4) {
                             entry = ggml_backend_sched_expert_cache_find(
-                                sched, input, split_backend_id, expert_id, expert_size_copy, frequency);
+                                sched, input, split_backend_id, expert_id, expert_size_copy, frequency, priority);
                         }
 
                         struct ggml_backend_sched::expert_warm_entry * warm = NULL;
@@ -2248,7 +2318,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
                         if (entry == NULL && cache_decode && frequency >= 4) {
                             entry = ggml_backend_sched_expert_cache_add(
-                                sched, input, split_backend_id, expert_id, expert_size_copy, frequency);
+                                sched, input, split_backend_id, expert_id, expert_size_copy, frequency, priority);
                             if (entry != NULL) {
                                 struct ggml_tensor cache_tensor = ggml_backend_sched_byte_tensor(
                                     entry->buffer, ggml_backend_buffer_get_base(entry->buffer), entry->size);
@@ -2318,6 +2388,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         if (!sched->callback_eval) {
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
             if (ec != GGML_STATUS_SUCCESS) {
+                decay_expert_cache();
                 return ec;
             }
         } else {
@@ -2340,6 +2411,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
                 enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &gv);
                 if (ec != GGML_STATUS_SUCCESS) {
+                    decay_expert_cache();
                     return ec;
                 }
 
@@ -2393,6 +2465,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 sched->expert_cache_bytes/(1024.0*1024.0),
                 sched->expert_warm_bytes/(1024.0*1024.0));
     }
+
+    decay_expert_cache();
 
     if (sched->trace_file != NULL) {
         sched->trace_graph_count++;
@@ -2479,15 +2553,31 @@ ggml_backend_sched_t ggml_backend_sched_new(
     sched->expert_cache_budget = GGML_EXPERT_CACHE_MB ? strtoull(GGML_EXPERT_CACHE_MB, NULL, 10)*1024*1024 : 0;
     const char * GGML_EXPERT_WARM_MB = getenv("GGML_EXPERT_WARM_MB");
     sched->expert_warm_budget = GGML_EXPERT_WARM_MB ? strtoull(GGML_EXPERT_WARM_MB, NULL, 10)*1024*1024 : 0;
+    const char * GGML_EXPERT_CACHE_DECAY = getenv("GGML_EXPERT_CACHE_DECAY");
+    sched->expert_cache_decay = 0.0;
+    if (GGML_EXPERT_CACHE_DECAY != NULL) {
+        const char * begin = GGML_EXPERT_CACHE_DECAY;
+        const char * end = begin + strlen(begin);
+        double decay = 0.0;
+        const std::from_chars_result result = std::from_chars(begin, end, decay);
+        if (result.ec == std::errc() && result.ptr == end && decay > 0.0 && decay < 1.0) {
+            sched->expert_cache_decay = decay;
+        }
+    }
+    sched->expert_cache_decode_only = getenv("GGML_EXPERT_CACHE_DECODE_ONLY") != NULL;
     if (sched->expert_cache_budget > 0 || sched->expert_warm_budget > 0) {
         sched->expert_frequency = new ggml_backend_sched_expert_frequency();
+    }
+    if (sched->expert_cache_budget > 0 && sched->expert_cache_decay > 0.0) {
+        sched->expert_priority = new ggml_backend_sched_expert_priority();
     }
     const char * GGML_EXPERT_CACHE_DEBUG = getenv("GGML_EXPERT_CACHE_DEBUG");
     sched->expert_cache_debug = GGML_EXPERT_CACHE_DEBUG ? atoi(GGML_EXPERT_CACHE_DEBUG) : 0;
     if (sched->expert_cache_debug) {
-        GGML_LOG_INFO("expert cache: VRAM budget = %.2f MiB, warm RAM budget = %.2f MiB\n",
+        GGML_LOG_INFO("expert cache: VRAM budget = %.2f MiB, warm RAM budget = %.2f MiB, decay = %.3f\n",
                 sched->expert_cache_budget/(1024.0*1024.0),
-                sched->expert_warm_budget/(1024.0*1024.0));
+                sched->expert_warm_budget/(1024.0*1024.0),
+                sched->expert_cache_decay);
     }
 
     ggml_backend_sched_reset(sched);
@@ -2541,6 +2631,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     free(sched->expert_cache);
     free(sched->expert_warm);
     delete sched->expert_frequency;
+    delete sched->expert_priority;
     if (sched->trace_file != NULL) {
         fclose(sched->trace_file);
     }
