@@ -128,6 +128,12 @@ This prints per-graph cache hit/miss counts and H2D/D2D traffic. Do not enable i
 
 See [`docs/laguna-optimization.md`](docs/laguna-optimization.md) for the investigation history, correctness failure analysis, and detailed benchmark notes.
 
+## Dense Qwen3.6 27B on 16 GiB CUDA
+
+The Dense Qwen3.6 27B investigation covers stable quantized-KV scratch allocation, full-context MTP, and a bounded rolling MTP draft context for contexts up to 120k on an RTX 5060 Ti 16 GiB. The rolling mode keeps the target context intact while limiting only the MTP draft cache with `-cd`.
+
+See [`docs/qwen36-dense-optimization.md`](docs/qwen36-dense-optimization.md) for validated commands, VRAM and throughput measurements, and the MTP numerical-equivalence caveat.
+
 ---
 
 *Everything below this line is upstream TurboQuant+/llama.cpp content.*
