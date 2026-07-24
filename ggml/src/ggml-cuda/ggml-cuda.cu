@@ -3879,7 +3879,8 @@ static bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
             for (int src_idx = 0; src_idx < GGML_MAX_SRC; ++src_idx) {
                 const ggml_tensor * src = cgraph->nodes[j]->src[src_idx];
 
-                if (!src || src->op == GGML_OP_NONE) {
+                if (!src || (src->op == GGML_OP_NONE && (src->buffer == nullptr ||
+                        ggml_backend_buffer_get_usage(src->buffer) != GGML_BACKEND_BUFFER_USAGE_COMPUTE))) {
                     continue;
                 }
 
@@ -4461,6 +4462,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph 
         }
 
         if (bias_op == GGML_OP_ADD && !ggml_are_same_shape(bias_node->src[0], bias_node->src[1])) {
+            continue;
+        }
+
+        int out_nodes[] = { i + 1 };
+        if (!ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, out_nodes, 1)) {
             continue;
         }
 

@@ -12,11 +12,75 @@
 #include "llama-ext.h"
 #include "llama.h"
 
+#include <algorithm>
 #include <cinttypes>
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
+#include <functional>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
+
+// expert usage profiling
+static std::mutex g_expert_mtx;
+static std::vector<std::vector<int64_t>> g_expert_counts;
+static bool g_expert_dumped = false;
+
+static bool expert_profile_enabled() {
+    static const bool enabled = std::getenv("LLAMA_EXPERT_PROFILE") != nullptr;
+    return enabled;
+}
+
+static void expert_profile_add(int il, int expert_id) {
+    std::lock_guard<std::mutex> lock(g_expert_mtx);
+    if ((size_t)il >= g_expert_counts.size()) {
+        return;
+    }
+    if ((size_t)expert_id >= g_expert_counts[il].size()) {
+        return;
+    }
+    g_expert_counts[il][expert_id]++;
+}
+
+static void expert_profile_init(int n_layer, int n_expert) {
+    std::lock_guard<std::mutex> lock(g_expert_mtx);
+    if (!g_expert_counts.empty()) return;
+    g_expert_counts.resize(n_layer);
+    for (auto & v : g_expert_counts) {
+        v.resize(n_expert, 0);
+    }
+}
+
+static void llama_dump_expert_profile() {
+    std::lock_guard<std::mutex> lock(g_expert_mtx);
+    if (g_expert_counts.empty() || g_expert_dumped) return;
+    g_expert_dumped = true;
+
+    int64_t grand_total = 0;
+    LLAMA_LOG_INFO("\n=== Expert Usage Profile ===\n");
+    for (int il = 0; il < (int)g_expert_counts.size(); il++) {
+        int64_t total = 0;
+        for (auto c : g_expert_counts[il]) total += c;
+        if (total == 0) continue;
+        grand_total += total;
+        LLAMA_LOG_INFO("Layer %3d (total %5" PRId64 "):", il, total);
+        // show top experts sorted by usage
+        std::vector<std::pair<int64_t,int>> sorted;
+        for (int e = 0; e < (int)g_expert_counts[il].size(); e++) {
+            if (g_expert_counts[il][e] > 0) {
+                sorted.push_back({g_expert_counts[il][e], e});
+            }
+        }
+        std::sort(sorted.begin(), sorted.end(), std::greater<>());
+        for (auto & p : sorted) {
+            LLAMA_LOG_INFO(" e%d:%" PRId64 "(%.1f%%)", p.second, p.first, 100.0*p.first/total);
+        }
+        LLAMA_LOG_INFO("\n");
+    }
+    LLAMA_LOG_INFO("Grand total: %" PRId64 " selections\n", grand_total);
+    LLAMA_LOG_INFO("=============================\n");
+}
 
 //
 // llama_context
@@ -419,6 +483,10 @@ llama_context::llama_context(
 }
 
 llama_context::~llama_context() {
+    if (expert_profile_enabled()) {
+        llama_dump_expert_profile();
+    }
+
     if (!model.hparams.no_alloc) {
         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
             ggml_backend_t             backend = backend_ptrs[i];
@@ -1399,6 +1467,43 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
         return nullptr;
+    }
+
+    // Expert profiling is intentionally opt-in because reading routing tensors
+    // back from CUDA synchronizes every batch.
+    if (expert_profile_enabled()) {
+        auto * gf = res->get_gf();
+        const int n_expert = (int)model.hparams.n_expert;
+        const int n_layer_all = (int)model.hparams.n_layer_all;
+        if (!g_expert_counts.empty() || n_expert <= 0) {
+            // already initialized or not an MoE model
+        } else {
+            expert_profile_init(n_layer_all, n_expert);
+        }
+        // read expert selection tensors (named "ffn_moe_topk-<il>")
+        if (!g_expert_counts.empty()) {
+            // need to synchronize before reading GPU tensors
+            ggml_backend_sched_synchronize(sched.get());
+            char name_buf[128];
+            // small temp buffer for one batch read
+            for (int il = 0; il < n_layer_all; il++) {
+                snprintf(name_buf, sizeof(name_buf), "ffn_moe_topk-%d", il);
+                ggml_tensor * t = ggml_graph_get_tensor(gf, name_buf);
+                if (!t) continue;
+                // shape: [n_expert_used, n_tokens], type I32
+                int n_used = (int)t->ne[0];
+                int n_tok  = (int)t->ne[1];
+                if (n_used <= 0 || n_tok <= 0) continue;
+                std::vector<int32_t> buf(n_used * n_tok);
+                ggml_backend_tensor_get(t, buf.data(), 0, buf.size() * sizeof(int32_t));
+                for (int i = 0; i < n_tok; i++) {
+                    for (int j = 0; j < n_used; j++) {
+                        int expert_id = buf[j + i * n_used];
+                        expert_profile_add(il, expert_id);
+                    }
+                }
+            }
+        }
     }
 
     ret = GGML_STATUS_SUCCESS;

@@ -14,13 +14,23 @@
 #include "ggml-impl.h"
 
 #include <assert.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <charconv>
+#include <future>
+#include <unordered_map>
+#include <utility>
 #include <vector>
+
+#ifdef __linux__
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #ifdef __APPLE__
 #include <sys/types.h>
@@ -767,9 +777,40 @@ struct ggml_backend_sched_split {
     int i_end;
     struct ggml_tensor * inputs[GGML_SCHED_MAX_SPLIT_INPUTS];
     int n_inputs;
+    size_t offload_weight_bytes;
+    const struct ggml_tensor * moe_ids;
     // graph view of this split
     struct ggml_cgraph graph;
 };
+
+struct ggml_backend_sched_expert_key {
+    const struct ggml_tensor * host_tensor;
+    int backend_id;
+    int32_t expert_id;
+
+    bool operator==(const ggml_backend_sched_expert_key & other) const {
+        return host_tensor == other.host_tensor && backend_id == other.backend_id && expert_id == other.expert_id;
+    }
+};
+
+struct ggml_backend_sched_expert_key_hash {
+    size_t operator()(const ggml_backend_sched_expert_key & key) const {
+        size_t hash = std::hash<const void *>()(key.host_tensor);
+        hash ^= std::hash<int>()(key.backend_id) + 0x9e3779b9 + (hash << 6) + (hash >> 2);
+        hash ^= std::hash<int32_t>()(key.expert_id) + 0x9e3779b9 + (hash << 6) + (hash >> 2);
+        return hash;
+    }
+};
+
+using ggml_backend_sched_expert_frequency = std::unordered_map<
+    ggml_backend_sched_expert_key,
+    uint64_t,
+    ggml_backend_sched_expert_key_hash>;
+
+using ggml_backend_sched_expert_priority = std::unordered_map<
+    ggml_backend_sched_expert_key,
+    double,
+    ggml_backend_sched_expert_key_hash>;
 
 struct ggml_backend_sched {
     bool is_reset; // true if the scheduler has been reset since the last graph split
@@ -818,6 +859,63 @@ struct ggml_backend_sched {
 
     bool op_offload;
 
+    struct expert_cache_entry {
+        const struct ggml_tensor * host_tensor;
+        int backend_id;
+        int32_t expert_id;
+        size_t size;
+        ggml_backend_buffer_t buffer;
+        uint64_t last_use;
+        uint64_t frequency;
+        double priority;
+    };
+
+    struct expert_warm_entry {
+        const struct ggml_tensor * host_tensor;
+        int backend_id;
+        int32_t expert_id;
+        size_t size;
+        ggml_backend_buffer_t buffer;
+        ggml_backend_event_t event;
+        bool pending;
+        uint64_t last_use;
+        uint64_t frequency;
+    };
+
+    expert_cache_entry * expert_cache;
+    size_t expert_cache_count;
+    size_t expert_cache_capacity;
+    size_t expert_cache_bytes;
+    size_t expert_cache_budget;
+    uint64_t expert_cache_clock;
+    uint64_t expert_cache_hits;
+    uint64_t expert_cache_misses;
+    uint64_t expert_cache_evictions;
+    uint64_t expert_bytes_h2d;
+    uint64_t expert_bytes_d2d;
+    int expert_cache_debug;
+    ggml_backend_sched_expert_frequency * expert_frequency;
+    ggml_backend_sched_expert_priority * expert_priority;
+    double expert_cache_decay;
+    bool expert_cache_decode_only;
+    size_t moe_group_budget;
+    bool moe_willneed;
+    bool moe_willneed_async;
+    FILE * trace_file;
+    uint64_t trace_graph_count;
+    uint64_t trace_graph_skip;
+    uint64_t trace_graph_limit;
+
+    expert_warm_entry * expert_warm;
+    size_t expert_warm_count;
+    size_t expert_warm_capacity;
+    size_t expert_warm_bytes;
+    size_t expert_warm_budget;
+    uint64_t expert_warm_clock;
+    uint64_t expert_warm_hits;
+    uint64_t expert_warm_misses;
+    uint64_t expert_warm_evictions;
+
     int debug;
 
     // used for debugging graph reallocations [GGML_SCHED_DEBUG_REALLOC]
@@ -831,6 +929,307 @@ struct ggml_backend_sched {
 #define tensor_backend_id(tensor) sched->hv_tensor_backend_ids[hash_id(tensor)]
 #define tensor_id_copy(id, backend_id, copy_id) sched->hv_tensor_copies[(id) * sched->n_backends * sched->n_copies + (backend_id) * sched->n_copies + (copy_id)]
 #define tensor_copy(tensor, backend_id, copy_id) tensor_id_copy(hash_id(tensor), backend_id, copy_id)
+
+static struct ggml_tensor ggml_backend_sched_byte_tensor(ggml_backend_buffer_t buffer, void * data, size_t size) {
+    struct ggml_tensor tensor = {};
+    tensor.type = GGML_TYPE_I8;
+    tensor.buffer = buffer;
+    tensor.ne[0] = size;
+    tensor.ne[1] = 1;
+    tensor.ne[2] = 1;
+    tensor.ne[3] = 1;
+    tensor.nb[0] = 1;
+    tensor.nb[1] = size;
+    tensor.nb[2] = size;
+    tensor.nb[3] = size;
+    tensor.data = data;
+    return tensor;
+}
+
+#ifdef __linux__
+static void ggml_backend_sched_willneed(const void * data, size_t size) {
+    static const size_t page_size = sysconf(_SC_PAGESIZE);
+    const uintptr_t start = (uintptr_t) data;
+    const uintptr_t first = start & ~(page_size - 1);
+    const uintptr_t last = (start + size + page_size - 1) & ~(page_size - 1);
+    madvise((void *) first, last - first, MADV_WILLNEED);
+}
+
+static void ggml_backend_sched_willneed_ranges(
+        const std::vector<std::pair<const void *, size_t>> & ranges) {
+    for (const auto & range : ranges) {
+        ggml_backend_sched_willneed(range.first, range.second);
+    }
+}
+#endif
+
+static uint64_t ggml_backend_sched_expert_frequency_add(
+        ggml_backend_sched_t sched,
+        const struct ggml_tensor * host_tensor,
+        int backend_id,
+        int32_t expert_id,
+        uint64_t count,
+        double * priority) {
+    if (sched->expert_frequency == NULL) {
+        *priority = 0.0;
+        return 0;
+    }
+
+    const ggml_backend_sched_expert_key key = { host_tensor, backend_id, expert_id };
+    if (count == 0) {
+        const auto frequency_it = sched->expert_frequency->find(key);
+        const uint64_t frequency = frequency_it != sched->expert_frequency->end() ? frequency_it->second : 0;
+        if (sched->expert_priority != NULL) {
+            const auto priority_it = sched->expert_priority->find(key);
+            *priority = priority_it != sched->expert_priority->end() ? priority_it->second : 0.0;
+        } else {
+            *priority = frequency;
+        }
+        return frequency;
+    }
+
+    uint64_t & frequency = (*sched->expert_frequency)[key];
+    frequency += count;
+    if (sched->expert_priority != NULL) {
+        double & score = (*sched->expert_priority)[key];
+        score += count;
+        *priority = score;
+    } else {
+        *priority = frequency;
+    }
+    return frequency;
+}
+
+static struct ggml_backend_sched::expert_cache_entry * ggml_backend_sched_expert_cache_find(
+        ggml_backend_sched_t sched,
+        const struct ggml_tensor * host_tensor,
+        int backend_id,
+        int32_t expert_id,
+        size_t size,
+        uint64_t frequency,
+        double priority) {
+    for (size_t i = 0; i < sched->expert_cache_count; ++i) {
+        struct ggml_backend_sched::expert_cache_entry * entry = &sched->expert_cache[i];
+        if (entry->host_tensor == host_tensor && entry->backend_id == backend_id &&
+            entry->expert_id == expert_id && entry->size == size) {
+            entry->last_use = ++sched->expert_cache_clock;
+            entry->frequency = frequency;
+            entry->priority = priority;
+            sched->expert_cache_hits++;
+            const uint64_t lookups = sched->expert_cache_hits + sched->expert_cache_misses;
+            if (sched->expert_cache_debug && lookups % 512 == 0) {
+                GGML_LOG_INFO("expert cache: hits = %" PRIu64 ", misses = %" PRIu64 ", evictions = %" PRIu64 ", resident = %.2f MiB\n",
+                        sched->expert_cache_hits,
+                        sched->expert_cache_misses,
+                        sched->expert_cache_evictions,
+                        sched->expert_cache_bytes/(1024.0*1024.0));
+            }
+            return entry;
+        }
+    }
+
+    sched->expert_cache_misses++;
+    const uint64_t lookups = sched->expert_cache_hits + sched->expert_cache_misses;
+    if (sched->expert_cache_debug && lookups % 512 == 0) {
+        GGML_LOG_INFO("expert cache: hits = %" PRIu64 ", misses = %" PRIu64 ", evictions = %" PRIu64 ", resident = %.2f MiB\n",
+                sched->expert_cache_hits,
+                sched->expert_cache_misses,
+                sched->expert_cache_evictions,
+                sched->expert_cache_bytes/(1024.0*1024.0));
+    }
+    return NULL;
+}
+
+static struct ggml_backend_sched::expert_cache_entry * ggml_backend_sched_expert_cache_add(
+        ggml_backend_sched_t sched,
+        const struct ggml_tensor * host_tensor,
+        int backend_id,
+        int32_t expert_id,
+        size_t size,
+        uint64_t frequency,
+        double priority) {
+    if (sched->expert_cache_budget == 0 || size > sched->expert_cache_budget) {
+        return NULL;
+    }
+    if (ggml_backend_dev_type(ggml_backend_get_device(sched->backends[backend_id])) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+        return NULL;
+    }
+
+    if (sched->expert_cache_bytes + size > sched->expert_cache_budget) {
+        struct ggml_backend_sched::expert_cache_entry * victim = NULL;
+        for (size_t i = 0; i < sched->expert_cache_count; ++i) {
+            struct ggml_backend_sched::expert_cache_entry * entry = &sched->expert_cache[i];
+            if (entry->backend_id != backend_id || entry->size != size) {
+                continue;
+            }
+            if (victim == NULL) {
+                victim = entry;
+            } else if (sched->expert_cache_decay > 0.0) {
+                if (entry->priority < victim->priority ||
+                    (entry->priority == victim->priority && entry->last_use < victim->last_use)) {
+                    victim = entry;
+                }
+            } else if (entry->frequency < victim->frequency ||
+                       (entry->frequency == victim->frequency && entry->last_use < victim->last_use)) {
+                victim = entry;
+            }
+        }
+        if (sched->expert_cache_decay > 0.0) {
+            if (victim == NULL || priority < victim->priority ||
+                (priority == victim->priority && victim->last_use == sched->expert_cache_clock)) {
+                return NULL;
+            }
+        } else if (victim == NULL || frequency < victim->frequency ||
+                   (frequency == victim->frequency && victim->last_use == sched->expert_cache_clock)) {
+            return NULL;
+        }
+
+        victim->host_tensor = host_tensor;
+        victim->expert_id = expert_id;
+        victim->last_use = ++sched->expert_cache_clock;
+        victim->frequency = frequency;
+        victim->priority = priority;
+        sched->expert_cache_evictions++;
+        return victim;
+    }
+
+    ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer(sched->bufts[backend_id], size);
+    if (buffer == NULL) {
+        return NULL;
+    }
+
+    if (sched->expert_cache_count == sched->expert_cache_capacity) {
+        const size_t capacity = sched->expert_cache_capacity ? 2*sched->expert_cache_capacity : 64;
+        void * entries = realloc(sched->expert_cache, capacity*sizeof(*sched->expert_cache));
+        if (entries == NULL) {
+            ggml_backend_buffer_free(buffer);
+            return NULL;
+        }
+        sched->expert_cache = (struct ggml_backend_sched::expert_cache_entry *) entries;
+        sched->expert_cache_capacity = capacity;
+    }
+
+    struct ggml_backend_sched::expert_cache_entry * entry = &sched->expert_cache[sched->expert_cache_count++];
+    entry->host_tensor = host_tensor;
+    entry->backend_id = backend_id;
+    entry->expert_id = expert_id;
+    entry->size = size;
+    entry->buffer = buffer;
+    entry->last_use = ++sched->expert_cache_clock;
+    entry->frequency = frequency;
+    entry->priority = priority;
+    sched->expert_cache_bytes += size;
+
+    return entry;
+}
+
+static struct ggml_backend_sched::expert_warm_entry * ggml_backend_sched_expert_warm_find(
+        ggml_backend_sched_t sched,
+        const struct ggml_tensor * host_tensor,
+        int backend_id,
+        int32_t expert_id,
+        size_t size,
+        uint64_t frequency) {
+    for (size_t i = 0; i < sched->expert_warm_count; ++i) {
+        struct ggml_backend_sched::expert_warm_entry * entry = &sched->expert_warm[i];
+        if (entry->host_tensor == host_tensor && entry->backend_id == backend_id &&
+            entry->expert_id == expert_id && entry->size == size) {
+            entry->last_use = ++sched->expert_warm_clock;
+            entry->frequency = frequency;
+            sched->expert_warm_hits++;
+            return entry;
+        }
+    }
+
+    sched->expert_warm_misses++;
+    return NULL;
+}
+
+static struct ggml_backend_sched::expert_warm_entry * ggml_backend_sched_expert_warm_add(
+        ggml_backend_sched_t sched,
+        const struct ggml_tensor * host_tensor,
+        int backend_id,
+        int32_t expert_id,
+        size_t size,
+        uint64_t frequency) {
+    if (sched->expert_warm_budget == 0 || size > sched->expert_warm_budget) {
+        return NULL;
+    }
+
+    if (sched->expert_warm_bytes + size > sched->expert_warm_budget) {
+        struct ggml_backend_sched::expert_warm_entry * victim = NULL;
+        for (size_t i = 0; i < sched->expert_warm_count; ++i) {
+            struct ggml_backend_sched::expert_warm_entry * entry = &sched->expert_warm[i];
+            if (entry->backend_id != backend_id || entry->size != size) {
+                continue;
+            }
+            if (victim == NULL || entry->frequency < victim->frequency ||
+                (entry->frequency == victim->frequency && entry->last_use < victim->last_use)) {
+                victim = entry;
+            }
+        }
+        if (victim == NULL || frequency < victim->frequency ||
+            (frequency == victim->frequency && victim->last_use == sched->expert_warm_clock)) {
+            return NULL;
+        }
+
+        if (victim->pending) {
+            if (victim->event != NULL) {
+                ggml_backend_event_synchronize(victim->event);
+            } else {
+                ggml_backend_synchronize(sched->backends[backend_id]);
+            }
+            victim->pending = false;
+        }
+        victim->host_tensor = host_tensor;
+        victim->expert_id = expert_id;
+        victim->last_use = ++sched->expert_warm_clock;
+        victim->frequency = frequency;
+        sched->expert_warm_evictions++;
+        return victim;
+    }
+
+    ggml_backend_dev_t dev = ggml_backend_get_device(sched->backends[backend_id]);
+    struct ggml_backend_dev_props props;
+    ggml_backend_dev_get_props(dev, &props);
+    if (!props.caps.host_buffer) {
+        return NULL;
+    }
+    ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev);
+    ggml_backend_buffer_t buffer = buft ? ggml_backend_buft_alloc_buffer(buft, size) : NULL;
+    if (buffer == NULL || ggml_backend_buffer_get_type(buffer) != buft) {
+        ggml_backend_buffer_free(buffer);
+        return NULL;
+    }
+
+    ggml_backend_event_t event = props.caps.events ? ggml_backend_event_new(dev) : NULL;
+
+    if (sched->expert_warm_count == sched->expert_warm_capacity) {
+        const size_t capacity = sched->expert_warm_capacity ? 2*sched->expert_warm_capacity : 64;
+        void * entries = realloc(sched->expert_warm, capacity*sizeof(*sched->expert_warm));
+        if (entries == NULL) {
+            ggml_backend_event_free(event);
+            ggml_backend_buffer_free(buffer);
+            return NULL;
+        }
+        sched->expert_warm = (struct ggml_backend_sched::expert_warm_entry *) entries;
+        sched->expert_warm_capacity = capacity;
+    }
+
+    struct ggml_backend_sched::expert_warm_entry * entry = &sched->expert_warm[sched->expert_warm_count++];
+    entry->host_tensor = host_tensor;
+    entry->backend_id = backend_id;
+    entry->expert_id = expert_id;
+    entry->size = size;
+    entry->buffer = buffer;
+    entry->event = event;
+    entry->pending = false;
+    entry->last_use = ++sched->expert_warm_clock;
+    entry->frequency = frequency;
+    sched->expert_warm_bytes += size;
+
+    return entry;
+}
 
 // returns the priority of the backend, lower id is higher priority
 static int ggml_backend_sched_backend_id(ggml_backend_sched_t sched, ggml_backend_t backend) {
@@ -1257,6 +1656,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         }
         split->i_start = 0;
         split->n_inputs = 0;
+        split->offload_weight_bytes = 0;
+        split->moe_ids = NULL;
         int cur_backend_id = split->backend_id;
         for (; i < graph->n_nodes; i++) {
             struct ggml_tensor * node = graph->nodes[i];
@@ -1282,8 +1683,15 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                     if (src->buffer != NULL && src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
                         int src_backend_id = tensor_backend_id(src);
                         if (src_backend_id != cur_backend_id && !ggml_backend_sched_buffer_supported(sched, src, cur_backend_id)) {
-                            need_new_split = true;
-                            break;
+                            const bool can_group_moe = sched->moe_group_budget > 0 &&
+                                node->op == GGML_OP_MUL_MAT_ID && j == 0 &&
+                                split->offload_weight_bytes > 0 &&
+                                split->moe_ids == node->src[2] &&
+                                split->offload_weight_bytes + ggml_nbytes(src) <= sched->moe_group_budget;
+                            if (!can_group_moe) {
+                                need_new_split = true;
+                                break;
+                            }
                         }
                     }
                     // check if the split has too many inputs
@@ -1313,6 +1721,8 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                 split->backend_id = node_backend_id;
                 split->i_start = i;
                 split->n_inputs = 0;
+                split->offload_weight_bytes = 0;
+                split->moe_ids = NULL;
                 cur_backend_id = node_backend_id;
             }
 
@@ -1366,6 +1776,13 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                         int n_inputs = split->n_inputs++;
                         GGML_ASSERT(n_inputs < GGML_SCHED_MAX_SPLIT_INPUTS);
                         split->inputs[n_inputs] = src;
+                        if (node->op == GGML_OP_MUL_MAT_ID && j == 0 &&
+                            src->buffer != NULL && src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+                            split->offload_weight_bytes += ggml_nbytes(src);
+                            if (split->moe_ids == NULL) {
+                                split->moe_ids = node->src[2];
+                            }
+                        }
                     }
                     node->src[j] = tensor_id_copy(src_id, cur_backend_id, sched->cur_copy);
                 }
@@ -1390,7 +1807,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         sched->prev_leaf_backend_ids = tmp;
     }
 
-    int graph_size = std::max(graph->n_nodes, graph->n_leafs) + sched->n_splits*GGML_SCHED_MAX_SPLIT_INPUTS*2*sched->n_copies;
+    int graph_size = std::max(graph->n_nodes, graph->n_leafs) + sched->n_splits*GGML_SCHED_MAX_SPLIT_INPUTS*3*sched->n_copies;
 
     // remember the actual graph_size for performing reallocation checks later [GGML_SCHED_DEBUG_REALLOC]
     sched->debug_prev_graph_size = sched->debug_graph_size;
@@ -1435,10 +1852,66 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
             graph_copy->nodes[graph_copy->n_nodes++] = input_cpy;
         }
 
+        auto is_split_input_copy = [&](const struct ggml_tensor * tensor) {
+            for (int j = 0; j < split->n_inputs; ++j) {
+                const size_t input_id = hash_id(split->inputs[j]);
+                if (tensor == tensor_id_copy(input_id, split->backend_id, sched->cur_copy)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        auto split_contains = [&](const struct ggml_tensor * tensor) {
+            for (int j = split->i_start; j < split->i_end; ++j) {
+                if (graph->nodes[j] == tensor) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
         for (int j = split->i_start; j < split->i_end; j++) {
             assert(graph_copy->size > graph_copy->n_nodes);
-            sched->node_backend_ids[graph_copy->n_nodes] = tensor_backend_id(graph->nodes[j]);
-            graph_copy->nodes[graph_copy->n_nodes++] = graph->nodes[j];
+            struct ggml_tensor * node = graph->nodes[j];
+            sched->node_backend_ids[graph_copy->n_nodes] = tensor_backend_id(node);
+            graph_copy->nodes[graph_copy->n_nodes++] = node;
+
+            if (node->op != GGML_OP_GLU) {
+                continue;
+            }
+
+            struct ggml_tensor * deps[2] = { NULL, NULL };
+            int n_deps = 0;
+            bool projections_in_split = true;
+            for (int src_id = 0; src_id < 2; ++src_id) {
+                struct ggml_tensor * projection = node->src[src_id];
+                if (projection != NULL && projection->op == GGML_OP_ADD_ID) {
+                    projection = projection->src[0];
+                }
+                if (projection == NULL || projection->op != GGML_OP_MUL_MAT_ID || !split_contains(projection)) {
+                    projections_in_split = false;
+                    break;
+                }
+                if (is_split_input_copy(projection->src[0])) {
+                    deps[n_deps++] = projection->src[0];
+                }
+            }
+
+            if (projections_in_split && n_deps > 0) {
+                // CUDA can fuse both projections into the GLU kernel. Keep staged
+                // weights live until the fused destination has been allocated.
+                struct ggml_tensor * dep = ggml_new_tensor_1d(sched->ctx, GGML_TYPE_I8, 1);
+                dep->src[0] = deps[0];
+                if (n_deps > 1) {
+                    dep->src[1] = deps[1];
+                }
+                ggml_format_name(dep, "%s#weight_dep", node->name);
+
+                assert(graph_copy->size > graph_copy->n_nodes);
+                sched->node_backend_ids[graph_copy->n_nodes] = split->backend_id;
+                graph_copy->nodes[graph_copy->n_nodes++] = dep;
+            }
         }
     }
 
@@ -1541,6 +2014,34 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
+    const bool trace_graph = sched->trace_file != NULL &&
+        sched->trace_graph_count >= sched->trace_graph_skip &&
+        (sched->trace_graph_limit == 0 ||
+         sched->trace_graph_count < sched->trace_graph_skip + sched->trace_graph_limit);
+    const uint64_t cache_hits_start = sched->expert_cache_hits;
+    const uint64_t cache_misses_start = sched->expert_cache_misses;
+    const uint64_t warm_hits_start = sched->expert_warm_hits;
+    const uint64_t warm_misses_start = sched->expert_warm_misses;
+    const uint64_t expert_h2d_start = sched->expert_bytes_h2d;
+    const uint64_t expert_d2d_start = sched->expert_bytes_d2d;
+    bool expert_routed_graph = false;
+    auto decay_expert_cache = [&]() {
+        if (!expert_routed_graph || sched->expert_priority == NULL) {
+            return;
+        }
+        for (auto it = sched->expert_priority->begin(); it != sched->expert_priority->end(); ) {
+            it->second *= sched->expert_cache_decay;
+            if (it->second < 0.01) {
+                it = sched->expert_priority->erase(it);
+            } else {
+                ++it;
+            }
+        }
+        for (size_t i = 0; i < sched->expert_cache_count; ++i) {
+            sched->expert_cache[i].priority *= sched->expert_cache_decay;
+        }
+        expert_routed_graph = false;
+    };
 
     ggml_tensor * prev_ids_tensor = nullptr;
     std::vector<int32_t> ids;
@@ -1550,6 +2051,26 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
+        const uint64_t split_start_us = trace_graph ? ggml_time_us() : 0;
+        uint64_t split_copy_done_us = split_start_us;
+        const ggml_tensor * moe_reuse_wait_ids = NULL;
+        bool moe_reuse_wait_done = false;
+#ifdef __linux__
+        struct moe_willneed_task {
+            ggml_tensor * input;
+            std::future<void> future;
+        };
+        std::vector<moe_willneed_task> moe_willneed_tasks;
+        auto finish_willneed = [&](ggml_tensor * input) {
+            for (moe_willneed_task & task : moe_willneed_tasks) {
+                if (task.input != input || !task.future.valid()) {
+                    continue;
+                }
+                task.future.get();
+                break;
+            }
+        };
+#endif
 
         // copy the input tensors to the split backend
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
@@ -1566,22 +2087,34 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 }
                 ggml_backend_tensor_copy(input, input_cpy);
             } else {
-                // wait for the split backend to finish using the input before overwriting it
+                // Find the MoE operation that consumes this split input. The first
+                // graph node is often unrelated for newer MoE architectures.
+                ggml_tensor * node = NULL;
+                for (int i = 0; i < split->graph.n_nodes; ++i) {
+                    ggml_tensor * candidate = split->graph.nodes[i];
+                    if (candidate->op == GGML_OP_MUL_MAT_ID && candidate->src[0] == input_cpy) {
+                        node = candidate;
+                        break;
+                    }
+                }
+                const bool streamed_moe_weight = node != NULL &&
+                    ggml_backend_buffer_get_usage(input->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+                    ggml_backend_buffer_is_host(input->buffer);
+
+                // One wait protects arena reuse; same-router staging copies are disjoint and stream-ordered.
                 if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
                     ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
-                } else {
+                } else if (!streamed_moe_weight || !moe_reuse_wait_done || moe_reuse_wait_ids != node->src[2]) {
                     ggml_backend_synchronize(split_backend);
+                    if (streamed_moe_weight) {
+                        moe_reuse_wait_ids = node->src[2];
+                        moe_reuse_wait_done = true;
+                    }
                 }
 
-                // when offloading MoE weights, we can reduce the amount of data copied by copying only the experts that are used
-                ggml_tensor * node = split->graph.nodes[0];
-                if (split->graph.n_nodes > 0 &&
-                    ggml_backend_buffer_get_usage(input->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
-                    ggml_backend_buffer_is_host(input->buffer) && (
-                    (node->src[0] == input_cpy && node->op == GGML_OP_MUL_MAT_ID)
-                    //|| (node->src[1] == input_cpy && node->op == GGML_OP_ADD_ID) /* GGML_OP_ADD_ID weights are small and not worth splitting */
-                    )) {
-
+                // When offloading MoE weights, copy only the selected experts.
+                if (streamed_moe_weight) {
+                    expert_routed_graph = true;
                     const int64_t n_expert   = node->op == GGML_OP_MUL_MAT_ID ? input->ne[2] : input->ne[1];
                     const size_t expert_size = node->op == GGML_OP_MUL_MAT_ID ? input->nb[2] : input->nb[1];
 
@@ -1617,47 +2150,212 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                             }
                         }
 
+#ifdef __linux__
+                        if (sched->moe_willneed) {
+                            for (int prefetch_id = input_id; prefetch_id < split->n_inputs; ++prefetch_id) {
+                                ggml_tensor * prefetch_input = split->inputs[prefetch_id];
+                                ggml_tensor * prefetch_copy = tensor_copy(prefetch_input, split_backend_id, sched->cur_copy);
+                                ggml_tensor * prefetch_node = NULL;
+                                for (int i = 0; i < split->graph.n_nodes; ++i) {
+                                    ggml_tensor * candidate = split->graph.nodes[i];
+                                    if (candidate->op == GGML_OP_MUL_MAT_ID && candidate->src[0] == prefetch_copy) {
+                                        prefetch_node = candidate;
+                                        break;
+                                    }
+                                }
+                                if (prefetch_node == NULL || prefetch_node->src[2] != node->src[2] ||
+                                    ggml_backend_buffer_get_usage(prefetch_input->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+                                    !ggml_backend_buffer_is_host(prefetch_input->buffer)) {
+                                    continue;
+                                }
+
+                                const int64_t prefetch_experts = prefetch_input->ne[2];
+                                const size_t prefetch_expert_size = prefetch_input->nb[2];
+                                std::vector<std::pair<const void *, size_t>> ranges;
+                                int32_t first_id = -1;
+                                int32_t last_id = -1;
+                                auto prefetch_group = [&](int32_t first, int32_t last) {
+                                    const size_t offset = first * prefetch_expert_size;
+                                    const size_t padding = last < prefetch_experts - 1 ?
+                                        std::min<size_t>(prefetch_expert_size, 512) : 0;
+                                    const size_t prefetch_size = (last - first + 1) * prefetch_expert_size + padding;
+                                    ranges.emplace_back((const uint8_t *) prefetch_input->data + offset, prefetch_size);
+                                };
+                                for (int32_t expert_id = 0; expert_id < prefetch_experts; ++expert_id) {
+                                    if (!ggml_bitset_get(used_ids.data(), expert_id)) {
+                                        continue;
+                                    }
+                                    if (first_id < 0) {
+                                        first_id = last_id = expert_id;
+                                    } else if (expert_id == last_id + 1) {
+                                        last_id = expert_id;
+                                    } else {
+                                        prefetch_group(first_id, last_id);
+                                        first_id = last_id = expert_id;
+                                    }
+                                }
+                                if (first_id >= 0) {
+                                    prefetch_group(first_id, last_id);
+                                }
+                                if (sched->moe_willneed_async) {
+                                    moe_willneed_tasks.push_back({
+                                        prefetch_input,
+                                        std::async(std::launch::async, [ranges = std::move(ranges)]() {
+                                            return ggml_backend_sched_willneed_ranges(ranges);
+                                        }),
+                                    });
+                                } else {
+                                    ggml_backend_sched_willneed_ranges(ranges);
+                                }
+                            }
+                        }
+#endif
+
                         prev_ids_tensor = ids_tensor;
+                        if (trace_graph) {
+                            fprintf(sched->trace_file, "route tensor=%s tokens=%" PRId64 " used=", input->name, ids_tensor->ne[1]);
+                            for (int32_t expert_id = 0; expert_id < n_expert; ++expert_id) {
+                                if (ggml_bitset_get(used_ids.data(), expert_id)) {
+                                    fprintf(sched->trace_file, "%d,", expert_id);
+                                }
+                            }
+                            fputc('\n', sched->trace_file);
+                            fflush(sched->trace_file);
+                        }
                     }
 
-                    // group consecutive experts and copy them together
-                    auto copy_experts = [&](int32_t first_id, int32_t last_id) {
-                        const size_t expert_offset = first_id * expert_size;
-                        const size_t expert_size_copy =  (last_id - first_id + 1) * expert_size;
-                        const size_t padding = std::min<size_t>(expert_size, 512);
-                        const size_t padding_end = last_id < n_expert - 1 ? padding : 0;
-
-                        ggml_backend_tensor_set_async(split_backend,
-                            input_cpy,
-                            (const uint8_t *)input->data + expert_offset, expert_offset,
-                            // copy a bit extra at the to ensure there are no NaNs in the padding of the last expert
-                            // this is necessary for MMQ in the CUDA backend
-                            expert_size_copy + padding_end);
-                    };
-
-                    int id = 0;
-                    while (!ggml_bitset_get(used_ids.data(), id)) {
-                        id++;
+#ifdef __linux__
+                    if (sched->moe_willneed_async) {
+                        finish_willneed(input);
                     }
-                    int32_t first_id = id;
-                    int32_t last_id = first_id;
+#endif
 
-                    for (++id; id < n_expert; ++id) {
-                        if (!ggml_bitset_get(used_ids.data(), id)) {
+                    // Decode-only mode keeps multi-token routed graphs on the grouped-copy path.
+                    const bool cache_decode = ids_tensor->ne[1] == 1;
+                    const bool cache_probe = sched->expert_cache_count > 0;
+                    const bool cache_prompt_bypass = !cache_decode && sched->expert_cache_decode_only;
+
+                    if ((sched->expert_cache_budget == 0 && sched->expert_warm_budget == 0) || cache_prompt_bypass) {
+                        // Keep adjacent selected experts in one transfer when no
+                        // persistent tier is enabled. This is the fast path used
+                        // by the original scheduler.
+                        auto copy_expert_group = [&](int32_t first_id, int32_t last_id) {
+                            const size_t expert_offset = first_id * expert_size;
+                            const size_t padding = last_id < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
+                            const size_t copy_size = (last_id - first_id + 1) * expert_size + padding;
+                            const void * source = (const uint8_t *) input->data + expert_offset;
+                            ggml_backend_tensor_set_async(
+                                split_backend,
+                                input_cpy,
+                                source,
+                                expert_offset,
+                                copy_size);
+                            sched->expert_bytes_h2d += copy_size;
+                        };
+
+                        int32_t first_id = -1;
+                        int32_t last_id = -1;
+                        for (int32_t expert_id = 0; expert_id < n_expert; ++expert_id) {
+                            if (!ggml_bitset_get(used_ids.data(), expert_id)) {
+                                continue;
+                            }
+                            if (first_id < 0) {
+                                first_id = last_id = expert_id;
+                            } else if (expert_id == last_id + 1) {
+                                last_id = expert_id;
+                            } else {
+                                copy_expert_group(first_id, last_id);
+                                first_id = last_id = expert_id;
+                            }
+                        }
+                        if (first_id >= 0) {
+                            copy_expert_group(first_id, last_id);
+                        }
+                    } else {
+                    for (int32_t expert_id = 0; expert_id < n_expert; ++expert_id) {
+                        if (!ggml_bitset_get(used_ids.data(), expert_id)) {
                             continue;
                         }
 
-                        if (id == last_id + 1) {
-                            last_id = id;
-                            continue;
+                        const size_t expert_offset = expert_id * expert_size;
+                        const size_t padding = expert_id < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
+                        const size_t expert_size_copy = expert_size + padding;
+                        uint64_t selected_count = 0;
+                        for (int64_t i1 = 0; i1 < ids_tensor->ne[1]; ++i1) {
+                            for (int64_t i0 = 0; i0 < ids_tensor->ne[0]; ++i0) {
+                                const int32_t id = ids[i1 * ids_tensor->nb[1]/sizeof(int32_t) + i0 * ids_tensor->nb[0]/sizeof(int32_t)];
+                                selected_count += id == expert_id;
+                            }
+                        }
+                        double priority = 0.0;
+                        const uint64_t frequency_count = sched->expert_cache_decode_only && !cache_decode ?
+                            0 : selected_count;
+                        const uint64_t frequency = ggml_backend_sched_expert_frequency_add(
+                            sched, input, split_backend_id, expert_id, frequency_count, &priority);
+                        const void * source_data = (const uint8_t *)input->data + expert_offset;
+
+                        struct ggml_backend_sched::expert_cache_entry * entry = NULL;
+                        if ((cache_decode || cache_probe) && frequency >= 4) {
+                            entry = ggml_backend_sched_expert_cache_find(
+                                sched, input, split_backend_id, expert_id, expert_size_copy, frequency, priority);
                         }
 
-                        copy_experts(first_id, last_id);
+                        struct ggml_backend_sched::expert_warm_entry * warm = NULL;
+                        if (entry == NULL && cache_decode && frequency >= 2) {
+                            warm = ggml_backend_sched_expert_warm_find(
+                                sched, input, split_backend_id, expert_id, expert_size_copy, frequency);
+                            if (warm == NULL) {
+                                warm = ggml_backend_sched_expert_warm_add(
+                                    sched, input, split_backend_id, expert_id, expert_size_copy, frequency);
+                                if (warm != NULL) {
+                                    memcpy(ggml_backend_buffer_get_base(warm->buffer), source_data, expert_size_copy);
+                                }
+                            }
+                            if (warm != NULL) {
+                                source_data = ggml_backend_buffer_get_base(warm->buffer);
+                            }
+                        }
 
-                        first_id = id;
-                        last_id = id;
+                        if (entry == NULL && cache_decode && frequency >= 4) {
+                            entry = ggml_backend_sched_expert_cache_add(
+                                sched, input, split_backend_id, expert_id, expert_size_copy, frequency, priority);
+                            if (entry != NULL) {
+                                struct ggml_tensor cache_tensor = ggml_backend_sched_byte_tensor(
+                                    entry->buffer, ggml_backend_buffer_get_base(entry->buffer), entry->size);
+                                ggml_backend_tensor_set_async(
+                                    split_backend,
+                                    &cache_tensor,
+                                    source_data,
+                                    0,
+                                    expert_size_copy);
+                                sched->expert_bytes_h2d += expert_size_copy;
+                            }
+                        }
+
+                        if (entry != NULL) {
+                            struct ggml_tensor cache_tensor = ggml_backend_sched_byte_tensor(
+                                entry->buffer, ggml_backend_buffer_get_base(entry->buffer), entry->size);
+                            struct ggml_tensor input_tensor = ggml_backend_sched_byte_tensor(
+                                input_cpy->buffer, (uint8_t *)input_cpy->data + expert_offset, entry->size);
+                            ggml_backend_tensor_copy_async(split_backend, split_backend, &cache_tensor, &input_tensor);
+                            sched->expert_bytes_d2d += entry->size;
+                        } else {
+                            ggml_backend_tensor_set_async(
+                                split_backend,
+                                input_cpy,
+                                source_data,
+                                expert_offset,
+                                expert_size_copy);
+                            sched->expert_bytes_h2d += expert_size_copy;
+                        }
+                        if (warm != NULL) {
+                            if (warm->event != NULL) {
+                                ggml_backend_event_record(warm->event, split_backend);
+                            }
+                            warm->pending = true;
+                        }
                     }
-                    copy_experts(first_id, last_id);
+                    }
                 } else {
                     // try async copy, but if not possible, we can still use a sync copy without synchronizing the dst backend, since we handle the synchronization here with multiple copies and events
                     // TODO: add public function to facilitate this, since applications do not have direct access to the backend interface
@@ -1674,9 +2372,23 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
+#ifdef __linux__
+        for (moe_willneed_task & task : moe_willneed_tasks) {
+            if (task.future.valid()) {
+                finish_willneed(task.input);
+            }
+        }
+#endif
+
+        if (trace_graph) {
+            ggml_backend_synchronize(split_backend);
+            split_copy_done_us = ggml_time_us();
+        }
+
         if (!sched->callback_eval) {
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
             if (ec != GGML_STATUS_SUCCESS) {
+                decay_expert_cache();
                 return ec;
             }
         } else {
@@ -1699,6 +2411,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
                 enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &gv);
                 if (ec != GGML_STATUS_SUCCESS) {
+                    decay_expert_cache();
                     return ec;
                 }
 
@@ -1713,12 +2426,50 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
+        if (trace_graph) {
+            ggml_backend_synchronize(split_backend);
+            const uint64_t split_done_us = ggml_time_us();
+            fprintf(sched->trace_file,
+                    "split=%d backend=%s nodes=%d inputs=%d weight_bytes=%zu copy_ms=%.3f compute_ms=%.3f total_ms=%.3f",
+                    split_id,
+                    ggml_backend_name(split_backend),
+                    split->i_end - split->i_start,
+                    split->n_inputs,
+                    split->offload_weight_bytes,
+                    (split_copy_done_us - split_start_us)/1000.0,
+                    (split_done_us - split_copy_done_us)/1000.0,
+                    (split_done_us - split_start_us)/1000.0);
+            for (int input_id = 0; input_id < split->n_inputs; ++input_id) {
+                fprintf(sched->trace_file, " input=%s", split->inputs[input_id]->name);
+            }
+            fputc('\n', sched->trace_file);
+            fflush(sched->trace_file);
+        }
+
         // record the event of this copy
         if (split->n_inputs > 0) {
             if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
                 ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
             }
         }
+    }
+
+    if (getenv("GGML_EXPERT_CACHE_DEBUG")) {
+        fprintf(stderr, "expert cache graph: VRAM +%" PRIu64 "/+%" PRIu64 " hit/miss, RAM +%" PRIu64 "/+%" PRIu64 " hit/miss, h2d = %.2f MiB, d2d = %.2f MiB, VRAM = %.2f MiB, RAM = %.2f MiB\n",
+                sched->expert_cache_hits - cache_hits_start,
+                sched->expert_cache_misses - cache_misses_start,
+                sched->expert_warm_hits - warm_hits_start,
+                sched->expert_warm_misses - warm_misses_start,
+                (sched->expert_bytes_h2d - expert_h2d_start)/(1024.0*1024.0),
+                (sched->expert_bytes_d2d - expert_d2d_start)/(1024.0*1024.0),
+                sched->expert_cache_bytes/(1024.0*1024.0),
+                sched->expert_warm_bytes/(1024.0*1024.0));
+    }
+
+    decay_expert_cache();
+
+    if (sched->trace_file != NULL) {
+        sched->trace_graph_count++;
     }
 
     return GGML_STATUS_SUCCESS;
@@ -1746,6 +2497,16 @@ ggml_backend_sched_t ggml_backend_sched_new(
 #endif
     const char * GGML_SCHED_DEBUG_REALLOC = getenv("GGML_SCHED_DEBUG_REALLOC");
     sched->debug_realloc = GGML_SCHED_DEBUG_REALLOC ? atoi(GGML_SCHED_DEBUG_REALLOC) : sched->debug_realloc;
+    const char * GGML_SCHED_MOE_GROUP_MB = getenv("GGML_SCHED_MOE_GROUP_MB");
+    sched->moe_group_budget = GGML_SCHED_MOE_GROUP_MB ? strtoull(GGML_SCHED_MOE_GROUP_MB, NULL, 10)*1024*1024 : 0;
+    sched->moe_willneed = getenv("GGML_SCHED_MOE_WILLNEED") != NULL;
+    sched->moe_willneed_async = sched->moe_willneed && getenv("GGML_SCHED_MOE_WILLNEED_ASYNC") != NULL;
+    const char * GGML_SCHED_TRACE_FILE = getenv("GGML_SCHED_TRACE_FILE");
+    sched->trace_file = GGML_SCHED_TRACE_FILE ? fopen(GGML_SCHED_TRACE_FILE, "w") : NULL;
+    const char * GGML_SCHED_TRACE_SKIP_GRAPHS = getenv("GGML_SCHED_TRACE_SKIP_GRAPHS");
+    sched->trace_graph_skip = GGML_SCHED_TRACE_SKIP_GRAPHS ? strtoull(GGML_SCHED_TRACE_SKIP_GRAPHS, NULL, 10) : 0;
+    const char * GGML_SCHED_TRACE_GRAPHS = getenv("GGML_SCHED_TRACE_GRAPHS");
+    sched->trace_graph_limit = GGML_SCHED_TRACE_GRAPHS ? strtoull(GGML_SCHED_TRACE_GRAPHS, NULL, 10) : 0;
 
     sched->n_backends = n_backends;
     sched->n_copies = parallel ? GGML_SCHED_MAX_COPIES : 1;
@@ -1757,7 +2518,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
     sched->hv_tensor_copies      = (ggml_tensor **) malloc(sched->hash_set.size * sched->n_backends * sched->n_copies * sizeof(struct ggml_tensor *));
 
     const size_t ggml_sched_max_splits = graph_size; // at most there is one split for each node in the graph
-    const size_t nodes_size = graph_size + ggml_sched_max_splits*GGML_SCHED_MAX_SPLIT_INPUTS*2;
+    const size_t nodes_size = graph_size + ggml_sched_max_splits*GGML_SCHED_MAX_SPLIT_INPUTS*3;
     sched->node_backend_ids = (int *) calloc(nodes_size, sizeof(sched->node_backend_ids[0]));
     sched->leaf_backend_ids = (int *) calloc(nodes_size, sizeof(sched->leaf_backend_ids[0]));
     sched->prev_node_backend_ids = (int *) calloc(nodes_size, sizeof(sched->prev_node_backend_ids[0]));
@@ -1766,7 +2527,7 @@ ggml_backend_sched_t ggml_backend_sched_new(
     sched->debug_graph_size = 0;
     sched->debug_prev_graph_size = 0;
 
-    sched->context_buffer_size = ggml_sched_max_splits*GGML_SCHED_MAX_SPLIT_INPUTS*2*sizeof(struct ggml_tensor) + ggml_graph_overhead_custom(graph_size, false);
+    sched->context_buffer_size = ggml_sched_max_splits*GGML_SCHED_MAX_SPLIT_INPUTS*3*sizeof(struct ggml_tensor) + ggml_graph_overhead_custom(graph_size, false);
     sched->context_buffer = (char *) malloc(sched->context_buffer_size);
 
     const int initial_splits_capacity = 16;
@@ -1788,6 +2549,37 @@ ggml_backend_sched_t ggml_backend_sched_new(
     sched->galloc = ggml_gallocr_new_n(sched->bufts, n_backends);
     sched->op_offload = op_offload;
 
+    const char * GGML_EXPERT_CACHE_MB = getenv("GGML_EXPERT_CACHE_MB");
+    sched->expert_cache_budget = GGML_EXPERT_CACHE_MB ? strtoull(GGML_EXPERT_CACHE_MB, NULL, 10)*1024*1024 : 0;
+    const char * GGML_EXPERT_WARM_MB = getenv("GGML_EXPERT_WARM_MB");
+    sched->expert_warm_budget = GGML_EXPERT_WARM_MB ? strtoull(GGML_EXPERT_WARM_MB, NULL, 10)*1024*1024 : 0;
+    const char * GGML_EXPERT_CACHE_DECAY = getenv("GGML_EXPERT_CACHE_DECAY");
+    sched->expert_cache_decay = 0.0;
+    if (GGML_EXPERT_CACHE_DECAY != NULL) {
+        const char * begin = GGML_EXPERT_CACHE_DECAY;
+        const char * end = begin + strlen(begin);
+        double decay = 0.0;
+        const std::from_chars_result result = std::from_chars(begin, end, decay);
+        if (result.ec == std::errc() && result.ptr == end && decay > 0.0 && decay < 1.0) {
+            sched->expert_cache_decay = decay;
+        }
+    }
+    sched->expert_cache_decode_only = getenv("GGML_EXPERT_CACHE_DECODE_ONLY") != NULL;
+    if (sched->expert_cache_budget > 0 || sched->expert_warm_budget > 0) {
+        sched->expert_frequency = new ggml_backend_sched_expert_frequency();
+    }
+    if (sched->expert_cache_budget > 0 && sched->expert_cache_decay > 0.0) {
+        sched->expert_priority = new ggml_backend_sched_expert_priority();
+    }
+    const char * GGML_EXPERT_CACHE_DEBUG = getenv("GGML_EXPERT_CACHE_DEBUG");
+    sched->expert_cache_debug = GGML_EXPERT_CACHE_DEBUG ? atoi(GGML_EXPERT_CACHE_DEBUG) : 0;
+    if (sched->expert_cache_debug) {
+        GGML_LOG_INFO("expert cache: VRAM budget = %.2f MiB, warm RAM budget = %.2f MiB, decay = %.3f\n",
+                sched->expert_cache_budget/(1024.0*1024.0),
+                sched->expert_warm_budget/(1024.0*1024.0),
+                sched->expert_cache_decay);
+    }
+
     ggml_backend_sched_reset(sched);
 
     return sched;
@@ -1802,6 +2594,27 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
             ggml_backend_event_free(sched->events[b][c]);
         }
     }
+    for (size_t i = 0; i < sched->expert_cache_count; ++i) {
+        ggml_backend_buffer_free(sched->expert_cache[i].buffer);
+    }
+    for (size_t i = 0; i < sched->expert_warm_count; ++i) {
+        if (sched->expert_warm[i].pending) {
+            if (sched->expert_warm[i].event != NULL) {
+                ggml_backend_event_synchronize(sched->expert_warm[i].event);
+            } else {
+                ggml_backend_synchronize(sched->backends[sched->expert_warm[i].backend_id]);
+            }
+        }
+        ggml_backend_event_free(sched->expert_warm[i].event);
+        ggml_backend_buffer_free(sched->expert_warm[i].buffer);
+    }
+    if (sched->expert_cache_debug && sched->expert_cache_hits + sched->expert_cache_misses > 0) {
+        GGML_LOG_INFO("expert cache: hits = %" PRIu64 ", misses = %" PRIu64 ", evictions = %" PRIu64 ", resident = %.2f MiB\n",
+                sched->expert_cache_hits,
+                sched->expert_cache_misses,
+                sched->expert_cache_evictions,
+                sched->expert_cache_bytes/(1024.0*1024.0));
+    }
     ggml_gallocr_free(sched->galloc);
     ggml_free(sched->ctx);
     ggml_hash_set_free(&sched->hash_set);
@@ -1815,6 +2628,13 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     free(sched->context_buffer);
     free(sched->graph.nodes);
     free(sched->graph.leafs);
+    free(sched->expert_cache);
+    free(sched->expert_warm);
+    delete sched->expert_frequency;
+    delete sched->expert_priority;
+    if (sched->trace_file != NULL) {
+        fclose(sched->trace_file);
+    }
     free(sched);
 }
 

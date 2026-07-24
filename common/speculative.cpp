@@ -1349,6 +1349,31 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         auto * ctx_tgt = this->params.ctx_tgt;
         auto * ctx_dft = this->params.ctx_dft;
 
+        auto * mem_dft = llama_get_memory(ctx_dft);
+        const uint32_t n_ctx_dft = llama_n_ctx_seq(ctx_dft);
+        const bool rolling = !is_mem_shared && n_ctx_dft < llama_n_ctx_seq(ctx_tgt);
+
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            if (i_batch_beg[seq_id] < 0) {
+                continue;
+            }
+
+            const llama_pos pos_first = batch_in.pos[i_batch_beg[seq_id]];
+
+            // Remove speculative positions beyond the target batch before mirroring it.
+            llama_memory_seq_rm(mem_dft, seq_id, pos_first, -1);
+
+            if (rolling) {
+                const int32_t n_in = i_batch_end[seq_id] - i_batch_beg[seq_id] + 1;
+                const int32_t n_keep = std::max(0, (int32_t) n_ctx_dft - n_in - params.n_max - 8);
+                const llama_pos discard_to = std::max<llama_pos>(0, pos_first - n_keep);
+                if (discard_to > 0 && !llama_memory_seq_rm(mem_dft, seq_id, 0, discard_to)) {
+                    LOG_ERR("%s: failed to evict rolling MTP cache before pos %d\n", __func__, (int) discard_to);
+                    return false;
+                }
+            }
+        }
+
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
 
         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode

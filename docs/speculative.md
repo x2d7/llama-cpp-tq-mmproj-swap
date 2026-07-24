@@ -161,6 +161,28 @@ Specifies a comma-separated list of speculative decoding types to use.
 | `ngram-map-k4v` | Use n-gram pattern matching with n-gram-keys and up to four m-gram values (experimental) |
 | `ngram-mod` | Use basic ngram hasher for speculative decoding with shared pool |
 
+### MTP draft context sizing
+
+For embedded MTP models, `--ctx-size-draft` (`-cd`) can bound the MTP draft context independently of the target context. When it is smaller than the target context, old draft-cache positions are evicted while the full target context is retained.
+
+For example, this keeps a 120k target context and a 4096-token rolling MTP draft context:
+
+```bash
+GGML_CUDA_FA_RESERVE_KV_SCRATCH=1 llama-server \
+  -m /path/to/combined-mtp-model.gguf \
+  -c 120000 -cd 4096 \
+  -ctk turbo3 -ctv turbo3 \
+  --spec-type draft-mtp --spec-draft-n-max 1
+```
+
+The rolling window affects only the MTP drafter. It does not truncate or shift the target model context. Use a draft window large enough for the expected local dependency length.
+
+### Numerical equivalence
+
+Speculative decoding verifies proposed tokens with the target model, but it does not guarantee byte-identical output compared with serial target decoding on floating-point hardware. Serial decoding evaluates one target token at a time, while speculative verification evaluates the current token and drafts in one target batch. Mathematically these operations are equivalent, but CUDA kernel shape and floating-point reduction order can slightly change logits. A close top-1/top-2 decision can therefore select a different token, including with greedy sampling.
+
+This distinction does not permit unverified draft tokens: the target sampler still decides every accepted token. It means that "lossless" describes the speculative algorithm under equivalent target logits, not bitwise identity between different GPU batch shapes. Use non-speculative decoding when exact reproducibility against a serial baseline is required.
+
 **Example:** Server-instance used to refactor source code.
 ```bash
 ./llama-server [...] --spec-type ngram-simple
