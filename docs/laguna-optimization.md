@@ -31,6 +31,8 @@ build/bin/llama-server \
 
 `-ncmoe 32` keeps the first 32 MoE layers CPU-resident so this model fits on a 16 GiB GPU. `GGML_OP_OFFLOAD_MIN_BATCH=1` still allows eligible routed MoE operations to execute on CUDA. The first decode tokens train the bounded VRAM expert cache, so the first request is not representative of steady performance.
 
+For prompt-heavy runs, use `-b 128 -ub 128`. The fixed-seed three-prompt aggregate was 2.165 t/s prompt and 1.022 t/s decode. Instruction and creative outputs, plus arithmetic, Python, and JSON probes, were byte-identical to `-ub 32`; one longer code-generation probe differed, so this setting is a throughput preset and not a blanket bitwise-equivalence claim.
+
 ## Runtime Controls
 
 | Setting | Description |
@@ -39,6 +41,8 @@ build/bin/llama-server \
 | `GGML_SCHED_MOE_WILLNEED=1` | Calls Linux `MADV_WILLNEED` for the exact selected mmap ranges before H2D staging. |
 | `GGML_SCHED_MOE_WILLNEED_ASYNC=1` | Prefetches grouped gate/up/down ranges concurrently and overlaps remaining prefetch work with current staging. |
 | `GGML_EXPERT_CACHE_MB=512` | Keeps frequent expert slices in VRAM and uses D2D copies on hits. |
+| `GGML_EXPERT_CACHE_DECAY=0.90` | Optional decay factor for the VRAM cache replacement priority. Must be between `0` and `1`. |
+| `GGML_EXPERT_CACHE_DECODE_ONLY=1` | Optional single-token decode-only policy that bypasses cache admission and frequency updates for multi-token routed graphs. |
 | `GGML_EXPERT_CACHE_DEBUG=1` | Optional per-graph cache and transfer diagnostics. Do not enable for quiet production runs. |
 
 The `WILLNEED` path is Linux-only. Other platforms retain the existing selected-expert transfer behavior.
@@ -56,6 +60,8 @@ All rows below produced correct output. Page-cache state changes absolute number
 | Async `WILLNEED`, no VRAM cache, 32 generated tokens | 1.267 t/s | 0.816 t/s | Repeated prompt on a warmed server. |
 | Async `WILLNEED` plus trained 512 MiB cache, 32 tokens | 0.768 t/s | 1.117 t/s | Deterministic `The quick brown fox` test. |
 | Different 11-token prompt plus trained cache, 32 tokens | 1.143 t/s | 1.017 t/s | Coherent output on different expert routes. |
+| Fixed-seed `-b 128 -ub 128`, three probes | 2.165 t/s | 1.022 t/s | Prompt-oriented batch preset; see the bitwise qualification above. |
+| Decode-only cache plus `GGML_EXPERT_CACHE_DECAY=0.90` | 1.946 t/s | 0.981 t/s | Paired baseline was 2.117 / 0.844 t/s; all three outputs matched. |
 
 The 512 MiB cache used about 15.37 GiB total VRAM and left roughly 478 MiB free. Earlier 640 MiB tests left unsafe headroom and did not improve throughput.
 
@@ -81,13 +87,21 @@ The deterministic continuation ` jumps over the lazy dog` remained stable across
 - Exact `MADV_WILLNEED` reduced the same request to about 5.52 GiB of physical reads.
 - Async prefetch reduced the critical prefetch wait further by loading gate/up/down ranges concurrently.
 - Once trained, the 512 MiB VRAM cache commonly reduces decode H2D from 836 MiB to about 500-730 MiB and replaces the rest with D2D traffic.
-- Prompt batches probe the trained cache but do not insert or evict entries because their broad expert union would destroy decode locality.
+- In the default policy, prompt batches probe the trained cache but do not insert entries because their broad expert union would destroy decode locality.
+- With `GGML_EXPERT_CACHE_DECODE_ONLY=1`, multi-token routed graphs use grouped selected copies and do not probe, insert, evict, or update decode frequency counters. Optional replacement priorities still advance by one decay step per routed graph. The validated setup uses `-np 1`; multi-sequence decode is not covered.
 
 ## PCIe Limit
 
 The GPU reports a capability of 32.0 GT/s x8 and the CPU root port supports up to x16, but this machine currently trains the link as x2. It idles at 2.5 GT/s x2 and reaches only 5.0 GT/s x2 under inference load.
 
 At PCIe Gen2 x2, theoretical payload bandwidth is roughly 0.93 GiB/s. This explains why a hot short decode can exceed 1 token/s but long generation remains sensitive to any disk misses. The old corrupted 4 t/s result is not achievable on this link with the correct transfer volume. Restoring x8 link width, using faster model storage, or adding enough RAM to retain the CPU-mapped expert working set should raise the ceiling substantially.
+
+## Rejected Experiments
+
+- Approximate next-layer speculative routing raised an aggregate decode benchmark from 0.860 t/s to 0.993 t/s (+15.4%), but changed the actual expert route and output. It is not a correctness-preserving optimization and is not shipped.
+- Correct next-layer `MADV_WILLNEED` prefetch reduced throughput: full top-10 decode measured 0.796 t/s versus 0.947 t/s for the paired baseline. The extra synchronization and storage contention outweighed any overlap.
+- A CUDA copy-stream experiment measured about 0.787 t/s. Naive scheduler double buffering attempted to allocate 42.8 GiB and failed with CUDA out-of-memory, so neither path is enabled.
+- `GGML_TQ_NATIVE=1` produced byte-identical fixed-seed outputs, with aggregate prefill -2.1% and decode +2.9%. The mixed result was not made a new default.
 
 ## Operational Notes
 

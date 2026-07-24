@@ -75,6 +75,17 @@ build/bin/llama-server \
   --host 127.0.0.1 --port 8088 --no-ui
 ```
 
+For prompt-heavy workloads, use `-b 128 -ub 128` instead of `-b 64 -ub 32`. A fixed-seed three-prompt run measured 2.165 t/s aggregate prompt throughput and 1.022 t/s aggregate decode throughput. The arithmetic, Python, and JSON quality probes were byte-identical to `-ub 32`; one longer code-generation probe differed, so treat this as a measured throughput preset rather than a universal bitwise-equivalence guarantee.
+
+For decode-heavy workloads, set these before invoking the server command above:
+
+```bash
+export GGML_EXPERT_CACHE_DECAY=0.90
+export GGML_EXPERT_CACHE_DECODE_ONLY=1
+```
+
+`GGML_EXPERT_CACHE_DECODE_ONLY=1` keeps multi-token routed graphs on the grouped selected-copy path and updates cache frequency only from routed graphs with one token. The validated setup uses `-np 1`; multi-sequence decode is not covered by these measurements. `GGML_EXPERT_CACHE_DECAY` is optional; values must be a complete numeric string strictly between `0` and `1`. It decays replacement priorities once after every routed graph, including a bypassed multi-token graph. In a paired fixed-seed A/B run, `0.90` plus decode-only mode improved aggregate decode from 0.844 t/s to 0.981 t/s (+16.17%) while prompt throughput moved from 2.117 t/s to 1.946 t/s (-8.05%). Instruction, creative, and code outputs were byte-identical in that run.
+
 ### What the settings do
 
 | Setting | Purpose |
@@ -85,10 +96,12 @@ build/bin/llama-server \
 | `GGML_SCHED_MOE_WILLNEED=1` | Requests only the selected mmap ranges before CUDA staging instead of relying on broad sequential readahead. Linux only. |
 | `GGML_SCHED_MOE_WILLNEED_ASYNC=1` | Prefetches the grouped gate/up/down ranges concurrently and overlaps later prefetches with the current H2D copy. Linux only. |
 | `GGML_EXPERT_CACHE_MB=512` | Reserves up to 512 MiB of VRAM for frequently reused expert slices and replaces repeat H2D transfers with D2D copies. |
+| `GGML_EXPERT_CACHE_DECAY=0.90` | Optional exponential decay for expert cache replacement priorities; lower scores age out more quickly. |
+| `GGML_EXPERT_CACHE_DECODE_ONLY=1` | Optional single-token decode-only cache policy; multi-token routed graphs bypass cache admission and frequency updates. |
 | `-ncmoe 32` | Keeps the first 32 MoE layers CPU-resident. This value is specific to the tested Laguna model and 16 GiB GPU. |
 | `-ngl all` | Offloads every remaining eligible layer to CUDA. |
 
-The first generated tokens train the expert cache, so the first request is slower. Prompt batches may read an already-trained cache but do not fill it with their broad working set. On the tested 16 GiB card, the 512 MiB cache used about 15.37 GiB total VRAM and left roughly 478 MiB free. Larger cache budgets did not improve earlier tests and left unsafe headroom.
+The first generated tokens train the expert cache, so the first request is slower. In the default policy, prompt batches may read an already-trained cache but do not insert entries. Decode-only mode bypasses the cache for multi-token routed graphs and leaves its decode frequency counters unchanged; optional replacement priorities still advance by one decay step per routed graph. On the tested 16 GiB card, the 512 MiB cache used about 15.37 GiB total VRAM and left roughly 478 MiB free. Larger cache budgets did not improve earlier tests and left unsafe headroom.
 
 ### Measured results
 
