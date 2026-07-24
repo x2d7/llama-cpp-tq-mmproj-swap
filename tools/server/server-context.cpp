@@ -975,6 +975,9 @@ private:
                 } else {
                     // MTP draft context lives on the target model, only context+compute are new
                     measure_model_bytes = false;
+                    if (params_base.speculative.draft.n_ctx > 0) {
+                        params_dft.n_ctx = params_base.speculative.draft.n_ctx;
+                    }
                 }
 
                 params_dft.n_outputs_max = params_base.n_parallel;
@@ -1100,6 +1103,10 @@ private:
                     params_base.model.path.c_str());
 
             auto cparams_mtp = common_context_params_to_llama(params_base);
+            if (params_base.speculative.draft.n_ctx > 0) {
+                cparams_mtp.n_ctx = params_base.speculative.draft.n_ctx;
+                SRV_INF("using rolling MTP context of %u tokens\n", cparams_mtp.n_ctx);
+            }
             cparams_mtp.ctx_type      = LLAMA_CONTEXT_TYPE_MTP;
             cparams_mtp.type_k        = params_base.speculative.draft.cache_type_k;
             cparams_mtp.type_v        = params_base.speculative.draft.cache_type_v;
